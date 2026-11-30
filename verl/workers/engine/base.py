@@ -133,6 +133,11 @@ class BaseEngine:
             grad_norm_after_clip = getattr(self, "grad_norm_after_clip", None)
             if grad_norm_after_clip is not None:
                 outputs["metrics"]["grad_norm_after_clip"] = grad_norm_after_clip
+            # [memdata patch 2026-11-30] forward optimizer-level gradient & cross-rank sync diagnostics to W&B.
+            extra_opt_metrics = getattr(getattr(self, "optimizer", None), "last_diag_metrics", None)
+            if extra_opt_metrics:
+                for k, v in extra_opt_metrics.items():
+                    outputs["metrics"][k] = v
         return outputs
 
     def infer_batch(self, data: TensorDict, loss_function: Optional[Callable] = None) -> Any:

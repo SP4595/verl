@@ -295,7 +295,7 @@ class AutomodelOptimizerConfig(OptimizerConfig):
         return super().__post_init__()
 
 
-def build_optimizer(parameters, config: FSDPOptimizerConfig):
+def build_optimizer(parameters, config: FSDPOptimizerConfig, *, named_parameters=None):
     """Build an optimizer based on the configuration.
 
     Dynamically imports and instantiates an optimizer class from the specified module.
@@ -348,4 +348,6 @@ def build_optimizer(parameters, config: FSDPOptimizerConfig):
             f"Available optimizers: {dir(module)}"
         ) from e
 
+    if getattr(optimizer_cls, "ACCEPTS_NAMED_PARAMETERS", False) and named_parameters is not None:
+        return optimizer_cls(named_parameters, **optimizer_args)
     return optimizer_cls(parameters, **optimizer_args)
