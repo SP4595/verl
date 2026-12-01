@@ -16,7 +16,6 @@
 # limitations under the License.
 """Pretrain utilities."""
 
-import functools
 import inspect
 import logging
 import os
@@ -885,10 +884,6 @@ def offload_megatron_copy_params(optimizers):
     for _opt in _iter_opts(optimizers):
         if hasattr(_opt, "shard_fp32_from_float16_groups"):
             offload_group_to_cpu(_opt.shard_fp32_from_float16_groups)
-        # Non-distributed Float16OptimizerWithFloat16Params (e.g. non-dist Muon/AdamW)
-        # stores its FP32 master weights under fp32_from_float16_groups instead.
-        if hasattr(_opt, "fp32_from_float16_groups"):
-            offload_group_to_cpu(_opt.fp32_from_float16_groups)
 
 
 @torch.no_grad()
@@ -930,8 +925,6 @@ def load_megatron_copy_params(optimizers):
     for _opt in _iter_opts(optimizers):
         if hasattr(_opt, "shard_fp32_from_float16_groups"):
             load_group_to_gpu(_opt.shard_fp32_from_float16_groups)
-        if hasattr(_opt, "fp32_from_float16_groups"):
-            load_group_to_gpu(_opt.fp32_from_float16_groups)
 
 
 @torch.no_grad()
@@ -963,9 +956,6 @@ def offload_megatron_optimizer(optimizers):
                         v["exp_avg"] = v["exp_avg"].to("cpu", non_blocking=True)
                     if "exp_avg_sq" in v:
                         v["exp_avg_sq"] = v["exp_avg_sq"].to("cpu", non_blocking=True)
-                    # Offload Muon / OrthogonalizedOptimizer EMA momentum buffer to CPU.
-                    if "momentum_buffer" in v:
-                        v["momentum_buffer"] = v["momentum_buffer"].to("cpu", non_blocking=True)
                     # Offload additional optimizer state that is stored under
                     # "master_param" when use_precision_aware_optimizer=True.
                     if "master_param" in v:
@@ -1007,9 +997,6 @@ def load_megatron_optimizer(optimizers):
                         v["exp_avg"] = v["exp_avg"].to(get_device_id(), non_blocking=True)
                     if "exp_avg_sq" in v:
                         v["exp_avg_sq"] = v["exp_avg_sq"].to(get_device_id(), non_blocking=True)
-                    # Reload Muon / OrthogonalizedOptimizer EMA momentum buffer to GPU.
-                    if "momentum_buffer" in v:
-                        v["momentum_buffer"] = v["momentum_buffer"].to(get_device_id(), non_blocking=True)
                     # Load additional optimizer state that is stored under
                     # "master_param" when use_precision_aware_optimizer=True.
                     if "master_param" in v:
@@ -1735,31 +1722,6 @@ def get_transformer_layer_offset(pipeline_rank, vp_stage, config: TransformerCon
     return offset
 
 
-def _has_non_distributed_sub_optimizer(optimizer) -> bool:
-    """Return True if optimizer (or any sub-optimizer in ChainedOptimizer) is non-distributed.
-
-    When DDP is built with ``use_distributed_optimizer=True`` (for contiguous param/grad buffers
-    used by verl offload & vLLM weight sync) while a non-distributed optimizer such as
-    ``Float16OptimizerWithFloat16Params`` (non-dist Muon/AdamW) updates 100% of local parameters
-    without ``all_gather_params``, Megatron's default ``reduce_scatter`` would leave ``(DP-1)/DP``
-    of every grad bucket unsynchronized across DP ranks. Detecting this case lets
-    ``register_megatron_training_hooks`` force exact full-buffer ``all_reduce``.
-    """
-    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
-
-    dist_opt_types: list[type] = [DistributedOptimizer]
-    try:
-        from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
-
-        dist_opt_types.append(LayerWiseDistributedOptimizer)
-    except ImportError:
-        pass
-    dist_tuple = tuple(dist_opt_types)
-
-    sub_opts = optimizer.chained_optimizers if isinstance(optimizer, ChainedOptimizer) else [optimizer]
-    return any(not isinstance(sub, dist_tuple) for sub in sub_opts)
-
-
 def register_megatron_training_hooks(model: list[torch.nn.Module], optimizer):
     from megatron.core.distributed import finalize_model_grads
     from megatron.core.utils import get_model_config
@@ -1769,26 +1731,11 @@ def register_megatron_training_hooks(model: list[torch.nn.Module], optimizer):
     except ImportError:
         megatron_FSDP = DDP
 
-    non_dist_opt = _has_non_distributed_sub_optimizer(optimizer)
-
     # register some callbacks for megatron training, following https://github.com/NVIDIA/Megatron-LM/blob/core_v0.15.0rc7/megatron/training/training.py#L2039-L2057
     for one_model in model:
         config = get_model_config(one_model)
         config.grad_scale_func = optimizer.scale_loss
-
-        ddp_use_dist_opt = bool(getattr(getattr(one_model, "ddp_config", None), "use_distributed_optimizer", False))
-        if non_dist_opt and ddp_use_dist_opt:
-            # Force full DP all_reduce instead of reduce_scatter so non-distributed optimizers
-            # (e.g. non-dist Muon + AdamW) receive 100% identical gradients on every DP rank.
-            one_model.ddp_config.overlap_grad_reduce = False
-            config.finalize_model_grads_func = functools.partial(finalize_model_grads, force_all_reduce=True)
-            logger.warning(
-                "Detected non-distributed optimizer under ddp_config.use_distributed_optimizer=True; "
-                "disabled overlap_grad_reduce and bound finalize_model_grads(force_all_reduce=True) "
-                "to prevent silent cross-rank gradient desync."
-            )
-        else:
-            config.finalize_model_grads_func = finalize_model_grads
+        config.finalize_model_grads_func = finalize_model_grads
 
         overlap_param_gather = getattr(optimizer.config, "overlap_param_gather", False)
         overlap_grad_reduce = getattr(one_model.ddp_config, "overlap_grad_reduce", False)
