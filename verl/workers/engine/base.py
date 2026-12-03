@@ -134,10 +134,15 @@ class BaseEngine:
             if grad_norm_after_clip is not None:
                 outputs["metrics"]["grad_norm_after_clip"] = grad_norm_after_clip
             # [memdata patch 2026-11-30] forward optimizer-level gradient & cross-rank sync diagnostics to W&B.
+            # Wrap scalar floats in verl Metric so DP>1 allgather_dict_into_dict + train_mini_batch aggregates
+            # them via Metric.aggregate_dp instead of chain.from_iterable (which expects nested micro-batch lists).
             extra_opt_metrics = getattr(getattr(self, "optimizer", None), "last_diag_metrics", None)
             if extra_opt_metrics:
+                from verl.utils.metric.utils import AggregationType, Metric
+
                 for k, v in extra_opt_metrics.items():
-                    outputs["metrics"][k] = v
+                    agg = AggregationType.MAX if "max" in k else AggregationType.MEAN
+                    outputs["metrics"][k] = Metric(aggregation=agg, value=float(v))
         return outputs
 
     def infer_batch(self, data: TensorDict, loss_function: Optional[Callable] = None) -> Any:
