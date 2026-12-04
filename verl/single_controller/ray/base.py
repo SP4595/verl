@@ -200,6 +200,22 @@ class ResourcePoolManager:
         For FSDP backend, uses max_colocate_count=1 to merge WorkerGroups.
         For Megatron backend, uses max_colocate_count>1 for different models.
         """
+        pool_resources: dict[str, str] = {}
+        raw_pool_resources = os.environ.get("VERL_POOL_RESOURCES_JSON", "").strip()
+        if raw_pool_resources:
+            import json as _json
+
+            parsed_pool_resources = _json.loads(raw_pool_resources)
+            if not isinstance(parsed_pool_resources, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) and v.strip()
+                for k, v in parsed_pool_resources.items()
+            ):
+                raise ValueError(
+                    "VERL_POOL_RESOURCES_JSON must be a JSON object mapping pool names to non-empty resource names, "
+                    f"got {raw_pool_resources!r}"
+                )
+            pool_resources = {k: v.strip() for k, v in parsed_pool_resources.items()}
+
         for resource_pool_name, process_on_nodes in self.resource_pool_spec.items():
             # max_colocate_count means the number of WorkerGroups (i.e. processes) in each RayResourcePool
             # For FSDP backend, using max_colocate_count=3: actor_critic_ref, rollout, reward model (optional)
@@ -210,6 +226,7 @@ class ResourcePoolManager:
                 use_gpu=True,
                 max_colocate_count=self.max_colocate_count,
                 name_prefix=resource_pool_name,
+                accelerator_type=pool_resources.get(resource_pool_name),
             )
             self.resource_pool_dict[resource_pool_name] = resource_pool
 

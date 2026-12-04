@@ -412,8 +412,10 @@ def compute_distillation_loss_reverse_kl_estimator(
     distillation_losses = kl_penalty(
         logprob=student_log_probs, ref_logprob=teacher_log_probs, kl_penalty=loss_config.loss_mode
     )
-    # Since k1 can be negative, log the mean absolute loss.
+    # Since k1 can be negative, log the mean absolute loss. Guard empty masks (e.g. padding or masked-out replies).
+    valid_losses = distillation_losses[response_mask_bool]
+    abs_loss_mean = valid_losses.abs().mean() if valid_losses.numel() > 0 else distillation_losses.new_tensor(0.0)
     metrics = {
-        "distillation/abs_loss": Metric(AggregationType.MEAN, distillation_losses[response_mask_bool].abs().mean()),
+        "distillation/abs_loss": Metric(AggregationType.MEAN, abs_loss_mean),
     }
     return distillation_losses, metrics
