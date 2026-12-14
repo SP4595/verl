@@ -1772,6 +1772,8 @@ class PPOTrainer(ABC):
             "ref_log_prob",
             "values",
             "turn_reward_override",
+            "chunk_id",
+            "chunk_reward",
         ]
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
 

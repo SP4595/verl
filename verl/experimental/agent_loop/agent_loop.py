@@ -167,6 +167,12 @@ class AgentLoopOutput(BaseModel):
         turn_reward_override = extra_fields.pop("turn_reward_override", None)
         if turn_reward_override is not None:
             output["turn_reward_override"] = torch.tensor(float(turn_reward_override), dtype=torch.float32)
+        chunk_id = extra_fields.pop("chunk_id", None)
+        if chunk_id is not None:
+            output["chunk_id"] = torch.tensor(int(chunk_id), dtype=torch.int64)
+        chunk_reward = extra_fields.pop("chunk_reward", None)
+        if chunk_reward is not None:
+            output["chunk_reward"] = torch.tensor(float(chunk_reward), dtype=torch.float32)
         return output
 
 

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from collections import Counter, defaultdict
+from collections.abc import Mapping
+import math
 from typing import Any
 
 import numpy as np
@@ -232,6 +234,227 @@ def _apply_turn_reward_overrides(
     return updated
 
 
+def _config_bool(config: Any, key: str, default: bool = False) -> bool:
+    """Safely read a boolean flag from a mapping or attribute-style config object.
+
+    Args:
+        config (Any): Algorithm config (``DictConfig``, ``dict``, dataclass, or ``None``).
+        key (str): Flag name to inspect.
+        default (bool): Value returned when ``config`` is ``None`` or lacks ``key``.
+            Defaults to ``False``.
+
+    Returns:
+        bool: Resolved boolean flag value.
+    """
+    if config is None:
+        return default
+    if isinstance(config, Mapping):
+        return bool(config.get(key, default))
+    getter = getattr(config, "get", None)
+    if callable(getter):
+        return bool(getter(key, default))
+    return bool(getattr(config, key, default))
+
+
+def _compute_chunk_grpo_advantages(
+    *,
+    batch_keys: list[str],
+    chunk_ids: torch.Tensor,
+    chunk_rewards: torch.Tensor,
+    norm_adv_by_std_in_grpo: bool,
+    epsilon: float = 1e-6,
+    metrics: dict[str, Any] | None = None,
+) -> tuple[torch.Tensor, dict[tuple[str, int], torch.Tensor], list[tuple[str, int] | None]]:
+    """Compute Chunk-Level GRPO advantages grouped by ``(uid, chunk_id)`` and broadcast within each chunk.
+
+    Each unique ``(uid, session_id, chunk_id)`` unit contributes exactly one scalar reward to its
+    ``(uid, chunk_id)`` group mean and standard deviation, preventing multi-turn retries inside one
+    chunk from skewing the baseline. Synthetic padding rows (``chunk_id < 0`` or non-finite
+    ``chunk_reward``) are excluded from all group statistics and assigned ``0.0`` advantage.
+
+    Args:
+        batch_keys (list[str]): TransferQueue keys formatted as ``"{uid}_{session_id}_{turn_idx}"``.
+        chunk_ids (torch.Tensor): Per-row integer chunk IDs, shape ``(num_rows,)``.
+        chunk_rewards (torch.Tensor): Per-row discounted chunk target returns $G_t$, shape ``(num_rows,)``.
+        norm_adv_by_std_in_grpo (bool): Whether to divide centered chunk rewards by unbiased group std.
+        epsilon (float): Numerical stability floor added to std denominator. Defaults to ``1e-6``.
+        metrics (dict[str, Any] | None): Optional metrics dictionary populated with chunk GRPO diagnostics.
+            Defaults to ``None``.
+
+    Returns:
+        tuple[torch.Tensor, dict[tuple[str, int], torch.Tensor], list[tuple[str, int] | None]]:
+            ``(row_advantages, chunk_group_tensors, row_group_keys)`` where ``row_advantages`` has
+            shape ``(num_rows,)`` on ``chunk_rewards.device``/``dtype``.
+
+    Raises:
+        ValueError: If row counts mismatch or turns within the same ``(uid, session_id, chunk_id)``
+            report conflicting ``chunk_reward`` values.
+    """
+    cid_flat = chunk_ids.reshape(-1)
+    rew_flat = chunk_rewards.reshape(-1)
+    num_rows = len(batch_keys)
+    if int(cid_flat.numel()) != num_rows or int(rew_flat.numel()) != num_rows:
+        raise ValueError(
+            f"Chunk tensor length mismatch: batch_keys={num_rows}, "
+            f"chunk_ids={int(cid_flat.numel())}, chunk_rewards={int(rew_flat.numel())}"
+        )
+
+    device = rew_flat.device
+    dtype = rew_flat.dtype
+    cid_list = cid_flat.detach().cpu().tolist()
+    rew_list = rew_flat.detach().cpu().tolist()
+
+    unit_rewards: dict[tuple[str, str, int], float] = {}
+    row_unit_keys: list[tuple[str, str, int] | None] = [None] * num_rows
+    row_group_keys: list[tuple[str, int] | None] = [None] * num_rows
+
+    for i, key in enumerate(batch_keys):
+        fields = key.rsplit("_", 2)
+        assert len(fields) == 3, f"Unexpected key format: {key}"
+        uid, session_id = fields[0], fields[1]
+        cid = int(cid_list[i])
+        rew = float(rew_list[i])
+        if cid < 0 or not math.isfinite(rew):
+            continue
+        unit_key = (uid, session_id, cid)
+        if unit_key in unit_rewards:
+            if abs(unit_rewards[unit_key] - rew) > 1e-5:
+                raise ValueError(
+                    f"Inconsistent chunk_reward inside unit {unit_key}: "
+                    f"{unit_rewards[unit_key]} vs {rew}"
+                )
+        else:
+            unit_rewards[unit_key] = rew
+        row_unit_keys[i] = unit_key
+        row_group_keys[i] = (uid, cid)
+
+    group_to_units: dict[tuple[str, int], list[tuple[str, str, int]]] = defaultdict(list)
+    for unit_key in unit_rewards:
+        uid, _, cid = unit_key
+        group_to_units[(uid, cid)].append(unit_key)
+
+    unit_advs: dict[tuple[str, str, int], float] = {}
+    group_tensors: dict[tuple[str, int], torch.Tensor] = {}
+    zero_var_groups = 0
+    group_sizes: list[int] = []
+    within_stds: list[float] = []
+
+    for group_key, units in group_to_units.items():
+        vals = torch.tensor([unit_rewards[u] for u in units], dtype=dtype, device=device)
+        group_tensors[group_key] = vals
+        group_size = int(vals.numel())
+        group_sizes.append(group_size)
+        if group_size < 2:
+            zero_var_groups += 1
+            within_stds.append(0.0)
+            for u in units:
+                unit_advs[u] = 0.0
+            continue
+        mean_val = vals.mean()
+        std_val = vals.std(unbiased=True)
+        std_scalar = float(std_val.item())
+        within_stds.append(std_scalar)
+        if std_scalar <= 1e-8:
+            zero_var_groups += 1
+            for u in units:
+                unit_advs[u] = 0.0
+            continue
+        if norm_adv_by_std_in_grpo:
+            adv_vec = (vals - mean_val) / (std_val + epsilon)
+        else:
+            adv_vec = vals - mean_val
+        for u, adv_val in zip(units, adv_vec.detach().cpu().tolist(), strict=True):
+            unit_advs[u] = float(adv_val)
+
+    row_scores = torch.zeros(num_rows, dtype=dtype, device=device)
+    valid_adv_abs: list[float] = []
+    for i, unit_key in enumerate(row_unit_keys):
+        if unit_key is not None:
+            adv_f = unit_advs[unit_key]
+            row_scores[i] = adv_f
+            valid_adv_abs.append(abs(adv_f))
+
+    if metrics is not None and group_sizes:
+        num_groups = len(group_sizes)
+        all_unit_rews = list(unit_rewards.values())
+        metrics["adv/chunk_groups_total"] = float(num_groups)
+        metrics["adv/chunk_zero_var_frac"] = float(zero_var_groups) / float(num_groups)
+        metrics["adv/chunk_group_size_mean"] = float(sum(group_sizes)) / float(num_groups)
+        metrics["adv/chunk_group_size_min"] = float(min(group_sizes))
+        metrics["adv/chunk_reward_mean"] = float(sum(all_unit_rews)) / float(len(all_unit_rews))
+        metrics["adv/chunk_reward_std_within_group"] = float(sum(within_stds)) / float(num_groups)
+        if valid_adv_abs:
+            metrics["adv/chunk_adv_abs_mean"] = float(sum(valid_adv_abs)) / float(len(valid_adv_abs))
+
+    return row_scores, group_tensors, row_group_keys
+
+
+def _apply_chunk_turn_reward_overrides(
+    scores: torch.Tensor,
+    *,
+    group_tensors: dict[tuple[str, int], torch.Tensor],
+    row_group_keys: list[tuple[str, int] | None],
+    turn_reward_override: torch.Tensor,
+    norm_adv_by_std_in_grpo: bool,
+    adv_floor: float = -1.0,
+    metrics: dict[str, Any] | None = None,
+) -> torch.Tensor:
+    """Apply bounded single-turn negative overrides relative to each turn's own ``(uid, chunk_id)`` group.
+
+    Args:
+        scores (torch.Tensor): Per-row chunk advantages, shape ``(num_rows,)``.
+        group_tensors (dict[tuple[str, int], torch.Tensor]): Deduplicated reward tensors per ``(uid, chunk_id)``.
+        row_group_keys (list[tuple[str, int] | None]): Mapping from row index to ``(uid, chunk_id)`` or ``None``
+            for synthetic padding rows.
+        turn_reward_override (torch.Tensor): Per-row float tensor (``NaN`` = normal turn, finite = override
+            effective reward such as ``0.0``), shape ``(num_rows,)``.
+        norm_adv_by_std_in_grpo (bool): Whether GRPO std normalization is enabled.
+        adv_floor (float): Lower clamp bound on the single-turn override advantage. Defaults to ``-1.0``.
+        metrics (dict[str, Any] | None): Optional metrics dictionary updated with override diagnostics.
+            Defaults to ``None``.
+
+    Returns:
+        torch.Tensor: Updated per-row scalar advantages of shape ``(num_rows,)``.
+    """
+    overrides = turn_reward_override.to(device=scores.device, dtype=scores.dtype).reshape(-1)
+    finite_mask = torch.isfinite(overrides)
+    valid_row_count = sum(1 for key in row_group_keys if key is not None)
+    override_indices = [
+        idx
+        for idx in torch.nonzero(finite_mask, as_tuple=False).reshape(-1).tolist()
+        if row_group_keys[idx] is not None
+    ]
+    num_overridden = len(override_indices)
+    if metrics is not None:
+        metrics["adv/turn_override_count"] = float(num_overridden)
+        metrics["adv/turn_override_frac"] = float(num_overridden) / float(max(valid_row_count, 1))
+    if num_overridden == 0:
+        return scores
+
+    updated = scores.clone()
+    applied_advs: list[float] = []
+    for row_idx in override_indices:
+        group_key = row_group_keys[row_idx]
+        assert group_key is not None
+        group_vals = group_tensors[group_key]
+        group_mean = group_vals.mean()
+        ov_val = overrides[row_idx]
+        if norm_adv_by_std_in_grpo:
+            extended = torch.cat([group_vals, ov_val.unsqueeze(0)], dim=0)
+            denom = extended.std(unbiased=True) if extended.numel() > 1 else torch.ones_like(group_mean)
+            raw_adv = (ov_val - group_mean) / (denom + 1e-6)
+        else:
+            raw_adv = ov_val - group_mean
+        bounded_override = torch.clamp(raw_adv, min=adv_floor, max=0.0)
+        clamped = torch.minimum(scores[row_idx], bounded_override)
+        updated[row_idx] = clamped
+        applied_advs.append(float(clamped.item()))
+
+    if metrics is not None and applied_advs:
+        metrics["adv/turn_override_adv_mean"] = float(sum(applied_advs)) / float(len(applied_advs))
+    return updated
+
+
 def compute_advantage_for_multi_trajectories(
     data: DataProto,
     batch_keys: list[str],
@@ -243,15 +466,21 @@ def compute_advantage_for_multi_trajectories(
     config: Any = None,
     metrics: dict[str, Any] | None = None,
 ) -> DataProto:
-    """Compute GRPO advantages from each session's final output. For non-GRPO
-    estimators, such as GAE, are delegated to the original compute_advantage() unchanged.
+    """Compute GRPO advantages from each session's final output or per-chunk discounted returns.
 
-    For GRPO, only the final output in each ``{uid}_{session_id}`` group participates
-    in advantage computation, and the result is broadcast to the other outputs in
-    the same session. Sessions whose AgentLoop returns ``None`` simply do not appear
-    in ``batch_keys``. If ``turn_reward_override`` is present in ``data.batch``, only
-    turns with finite override values receive the per-turn override advantage while
-    all normal turns in the same session keep their trajectory-level advantage.
+    For non-GRPO estimators (such as GAE), delegates to ``compute_advantage()`` unchanged.
+    For GRPO:
+    - **Chunk-Level mode** (active when ``chunk_id`` and ``chunk_reward`` are present in
+      ``data.batch`` with at least one valid non-padding row): groups deduplicated
+      ``(uid, session_id, chunk_id)`` returns by ``(uid, chunk_id)``, computes group-relative
+      advantages, and broadcasts each chunk's advantage strictly to turns inside that chunk.
+    - **Session-Level mode** (default when chunk tensors are absent): only the final output in
+      each ``{uid}_{session_id}`` group participates in advantage computation and is broadcast
+      across the whole session.
+
+    In both modes, if ``turn_reward_override`` is present in ``data.batch``, turns with finite
+    override values receive a bounded negative override advantage relative to their own group
+    while normal sibling turns keep their chunk/session advantage.
     """
     if adv_estimator != core_algos.AdvantageEstimator.GRPO:
         return compute_advantage(
@@ -263,6 +492,40 @@ def compute_advantage_for_multi_trajectories(
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
             config=config,
         )
+
+    batch_tensor_keys = set(data.batch.keys())
+    has_chunk_tensors = "chunk_id" in batch_tensor_keys and "chunk_reward" in batch_tensor_keys
+    if has_chunk_tensors:
+        chunk_ids_tensor = data.batch["chunk_id"]
+        chunk_rewards_tensor = data.batch["chunk_reward"]
+        has_valid_chunks = bool(
+            ((chunk_ids_tensor.reshape(-1) >= 0) & torch.isfinite(chunk_rewards_tensor.reshape(-1))).any().item()
+        )
+        if has_valid_chunks:
+            if _config_bool(config, "use_kl_in_reward", False):
+                raise NotImplementedError(
+                    "Chunk-wise GRPO does not yet support algorithm.use_kl_in_reward=True"
+                )
+            scores, group_tensors, row_group_keys = _compute_chunk_grpo_advantages(
+                batch_keys=batch_keys,
+                chunk_ids=chunk_ids_tensor,
+                chunk_rewards=chunk_rewards_tensor,
+                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                metrics=metrics,
+            )
+            if "turn_reward_override" in batch_tensor_keys:
+                scores = _apply_chunk_turn_reward_overrides(
+                    scores,
+                    group_tensors=group_tensors,
+                    row_group_keys=row_group_keys,
+                    turn_reward_override=data.batch["turn_reward_override"],
+                    norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                    metrics=metrics,
+                )
+            scores = scores.unsqueeze(-1) * data.batch["response_mask"]
+            data.batch["advantages"] = scores
+            data.batch["returns"] = scores
+            return data
 
     # final session of each agent loop: {uid}_{session_id} => (index, row_index)
     final_sessions: dict[str, tuple[int, int]] = {}

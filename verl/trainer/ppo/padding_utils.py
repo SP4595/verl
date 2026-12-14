@@ -123,6 +123,10 @@ def construct_minimal_padding_template(
 
     if "turn_reward_override" in template_sample:
         template_sample["turn_reward_override"] = torch.tensor(float("nan"), dtype=torch.float32)
+    if "chunk_id" in template_sample:
+        template_sample["chunk_id"] = torch.tensor(-1, dtype=torch.int64)
+    if "chunk_reward" in template_sample:
+        template_sample["chunk_reward"] = torch.tensor(float("nan"), dtype=torch.float32)
 
     # Update the fields and remove redundant parts
     template_sample.update(
