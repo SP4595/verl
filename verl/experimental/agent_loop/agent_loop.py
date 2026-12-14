@@ -29,6 +29,7 @@ and is designed to be fully replaceable by other agent frameworks such as:
 
 import asyncio
 import logging
+import math
 import os
 import random
 from abc import ABC, abstractmethod
@@ -168,11 +169,36 @@ class AgentLoopOutput(BaseModel):
         if turn_reward_override is not None:
             output["turn_reward_override"] = torch.tensor(float(turn_reward_override), dtype=torch.float32)
         chunk_id = extra_fields.pop("chunk_id", None)
-        if chunk_id is not None:
-            output["chunk_id"] = torch.tensor(int(chunk_id), dtype=torch.int64)
         chunk_reward = extra_fields.pop("chunk_reward", None)
-        if chunk_reward is not None:
-            output["chunk_reward"] = torch.tensor(float(chunk_reward), dtype=torch.float32)
+        if (chunk_id is None) != (chunk_reward is None):
+            raise ValueError(
+                "AgentLoopOutput.extra_fields must provide both chunk_id and chunk_reward together, "
+                f"got chunk_id={chunk_id!r}, chunk_reward={chunk_reward!r}"
+            )
+        if chunk_id is not None:
+            if isinstance(chunk_id, bool) or not isinstance(chunk_id, (int, np.integer)):
+                raise ValueError(
+                    "AgentLoopOutput.extra_fields['chunk_id'] must be an int, "
+                    f"got {type(chunk_id).__name__} ({chunk_id!r})"
+                )
+            if isinstance(chunk_reward, bool):
+                raise ValueError(
+                    f"AgentLoopOutput.extra_fields['chunk_reward'] must be a number, got bool ({chunk_reward!r})"
+                )
+            cid_int = int(chunk_id)
+            try:
+                crew_float = float(chunk_reward)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"AgentLoopOutput.extra_fields['chunk_reward'] must be a number, got {chunk_reward!r}"
+                ) from exc
+            if cid_int >= 0 and not math.isfinite(crew_float):
+                raise ValueError(
+                    f"AgentLoopOutput.extra_fields['chunk_reward'] must be finite for non-padding "
+                    f"chunk_id={cid_int}, got {chunk_reward!r}"
+                )
+            output["chunk_id"] = torch.tensor(cid_int, dtype=torch.int64)
+            output["chunk_reward"] = torch.tensor(crew_float, dtype=torch.float32)
         return output
 
 

@@ -287,11 +287,21 @@ def _compute_chunk_grpo_advantages(
             shape ``(num_rows,)`` on ``chunk_rewards.device``/``dtype``.
 
     Raises:
-        ValueError: If row counts mismatch or turns within the same ``(uid, session_id, chunk_id)``
-            report conflicting ``chunk_reward`` values.
+        ValueError: If dtypes/lengths are invalid, ``batch_keys`` are malformed, any non-padding row
+            (``chunk_id >= 0``) has a non-finite ``chunk_reward``, or turns within the same
+            ``(uid, session_id, chunk_id)`` report conflicting ``chunk_reward`` values.
     """
+    if chunk_ids.is_floating_point() or chunk_ids.dtype == torch.bool:
+        raise ValueError(f"chunk_id tensor must have an integer dtype (not bool/float), got {chunk_ids.dtype}")
+    if chunk_rewards.dtype == torch.bool:
+        raise ValueError(f"chunk_reward tensor must be numeric (not bool), got {chunk_rewards.dtype}")
+
     cid_flat = chunk_ids.reshape(-1)
-    rew_flat = chunk_rewards.reshape(-1)
+    rew_flat = (
+        chunk_rewards.reshape(-1)
+        if chunk_rewards.is_floating_point()
+        else chunk_rewards.reshape(-1).to(dtype=torch.float32)
+    )
     num_rows = len(batch_keys)
     if int(cid_flat.numel()) != num_rows or int(rew_flat.numel()) != num_rows:
         raise ValueError(
@@ -309,13 +319,22 @@ def _compute_chunk_grpo_advantages(
     row_group_keys: list[tuple[str, int] | None] = [None] * num_rows
 
     for i, key in enumerate(batch_keys):
+        if not isinstance(key, str):
+            raise ValueError(f"batch_keys[{i}] must be str, got {type(key).__name__} ({key!r})")
         fields = key.rsplit("_", 2)
-        assert len(fields) == 3, f"Unexpected key format: {key}"
+        if len(fields) != 3 or not fields[0] or not fields[1]:
+            raise ValueError(
+                f"Unexpected batch_key format (expected '{{uid}}_{{session_id}}_{{turn_idx}}'): {key!r}"
+            )
         uid, session_id = fields[0], fields[1]
         cid = int(cid_list[i])
         rew = float(rew_list[i])
-        if cid < 0 or not math.isfinite(rew):
+        if cid < 0:
             continue
+        if not math.isfinite(rew):
+            raise ValueError(
+                f"Non-finite chunk_reward={rew!r} on non-padding row idx={i} key={key!r} chunk_id={cid}"
+            )
         unit_key = (uid, session_id, cid)
         if unit_key in unit_rewards:
             if abs(unit_rewards[unit_key] - rew) > 1e-5:
@@ -415,8 +434,22 @@ def _apply_chunk_turn_reward_overrides(
 
     Returns:
         torch.Tensor: Updated per-row scalar advantages of shape ``(num_rows,)``.
+
+    Raises:
+        ValueError: If ``turn_reward_override`` length mismatches ``scores`` or contains ``±inf``.
     """
+    if turn_reward_override.dtype == torch.bool:
+        raise ValueError(f"turn_reward_override must be numeric (not bool), got {turn_reward_override.dtype}")
     overrides = turn_reward_override.to(device=scores.device, dtype=scores.dtype).reshape(-1)
+    if int(overrides.numel()) != int(scores.numel()):
+        raise ValueError(
+            f"turn_reward_override length ({int(overrides.numel())}) does not match "
+            f"scores length ({int(scores.numel())})"
+        )
+    if bool(torch.isinf(overrides).any().item()):
+        raise ValueError(
+            "turn_reward_override contains +/-inf; use NaN for normal turns and finite values for overrides"
+        )
     finite_mask = torch.isfinite(overrides)
     valid_row_count = sum(1 for key in row_group_keys if key is not None)
     override_indices = [
@@ -494,38 +527,76 @@ def compute_advantage_for_multi_trajectories(
         )
 
     batch_tensor_keys = set(data.batch.keys())
-    has_chunk_tensors = "chunk_id" in batch_tensor_keys and "chunk_reward" in batch_tensor_keys
-    if has_chunk_tensors:
+    has_chunk_id = "chunk_id" in batch_tensor_keys
+    has_chunk_reward = "chunk_reward" in batch_tensor_keys
+    if has_chunk_id != has_chunk_reward:
+        raise ValueError(
+            "Both 'chunk_id' and 'chunk_reward' must be present together in data.batch; "
+            f"got chunk_id={has_chunk_id}, chunk_reward={has_chunk_reward}"
+        )
+    if has_chunk_id and has_chunk_reward:
         chunk_ids_tensor = data.batch["chunk_id"]
         chunk_rewards_tensor = data.batch["chunk_reward"]
-        has_valid_chunks = bool(
-            ((chunk_ids_tensor.reshape(-1) >= 0) & torch.isfinite(chunk_rewards_tensor.reshape(-1))).any().item()
+        if chunk_ids_tensor.is_floating_point() or chunk_ids_tensor.dtype == torch.bool:
+            raise ValueError(
+                f"chunk_id tensor must have an integer dtype (not bool/float), got {chunk_ids_tensor.dtype}"
+            )
+        if chunk_rewards_tensor.dtype == torch.bool:
+            raise ValueError(
+                f"chunk_reward tensor must be numeric (not bool), got {chunk_rewards_tensor.dtype}"
+            )
+        cid_flat = chunk_ids_tensor.reshape(-1)
+        rew_flat = (
+            chunk_rewards_tensor.reshape(-1)
+            if chunk_rewards_tensor.is_floating_point()
+            else chunk_rewards_tensor.reshape(-1).to(dtype=torch.float32)
         )
-        if has_valid_chunks:
-            if _config_bool(config, "use_kl_in_reward", False):
-                raise NotImplementedError(
-                    "Chunk-wise GRPO does not yet support algorithm.use_kl_in_reward=True"
-                )
-            scores, group_tensors, row_group_keys = _compute_chunk_grpo_advantages(
-                batch_keys=batch_keys,
-                chunk_ids=chunk_ids_tensor,
-                chunk_rewards=chunk_rewards_tensor,
+        if int(cid_flat.numel()) != len(batch_keys) or int(rew_flat.numel()) != len(batch_keys):
+            raise ValueError(
+                f"Chunk tensor length mismatch: batch_keys={len(batch_keys)}, "
+                f"chunk_ids={int(cid_flat.numel())}, chunk_rewards={int(rew_flat.numel())}"
+            )
+        if int(data.batch["response_mask"].shape[0]) != len(batch_keys):
+            raise ValueError(
+                f"response_mask batch size ({int(data.batch['response_mask'].shape[0])}) "
+                f"does not match len(batch_keys) ({len(batch_keys)})"
+            )
+        real_chunk_mask = cid_flat >= 0
+        if bool((real_chunk_mask & ~torch.isfinite(rew_flat)).any().item()):
+            raise ValueError(
+                "Non-finite chunk_reward (NaN/inf) found on non-padding row (chunk_id >= 0); "
+                "refusing to silently drop or fall back"
+            )
+        if not bool(real_chunk_mask.any().item()):
+            # Every row in this batch is synthetic padding (chunk_id < 0): return strict zero advantages.
+            zeros = torch.zeros_like(data.batch["response_mask"], dtype=rew_flat.dtype)
+            data.batch["advantages"] = zeros
+            data.batch["returns"] = zeros
+            return data
+        if _config_bool(config, "use_kl_in_reward", False):
+            raise NotImplementedError(
+                "Chunk-wise GRPO does not yet support algorithm.use_kl_in_reward=True"
+            )
+        scores, group_tensors, row_group_keys = _compute_chunk_grpo_advantages(
+            batch_keys=batch_keys,
+            chunk_ids=chunk_ids_tensor,
+            chunk_rewards=rew_flat,
+            norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            metrics=metrics,
+        )
+        if "turn_reward_override" in batch_tensor_keys:
+            scores = _apply_chunk_turn_reward_overrides(
+                scores,
+                group_tensors=group_tensors,
+                row_group_keys=row_group_keys,
+                turn_reward_override=data.batch["turn_reward_override"],
                 norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
                 metrics=metrics,
             )
-            if "turn_reward_override" in batch_tensor_keys:
-                scores = _apply_chunk_turn_reward_overrides(
-                    scores,
-                    group_tensors=group_tensors,
-                    row_group_keys=row_group_keys,
-                    turn_reward_override=data.batch["turn_reward_override"],
-                    norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
-                    metrics=metrics,
-                )
-            scores = scores.unsqueeze(-1) * data.batch["response_mask"]
-            data.batch["advantages"] = scores
-            data.batch["returns"] = scores
-            return data
+        scores = scores.unsqueeze(-1) * data.batch["response_mask"]
+        data.batch["advantages"] = scores
+        data.batch["returns"] = scores
+        return data
 
     # final session of each agent loop: {uid}_{session_id} => (index, row_index)
     final_sessions: dict[str, tuple[int, int]] = {}
