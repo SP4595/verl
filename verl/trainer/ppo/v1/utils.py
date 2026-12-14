@@ -145,6 +145,93 @@ class MetricsAggregator:
         self.step_count = 0
 
 
+def _apply_turn_reward_overrides(
+    scores: torch.Tensor,
+    *,
+    final_data: DataProto,
+    row_to_local_index: list[int],
+    turn_reward_override: torch.Tensor,
+    norm_adv_by_std_in_grpo: bool,
+    adv_floor: float = -1.0,
+    metrics: dict[str, Any] | None = None,
+) -> torch.Tensor:
+    """Override per-turn advantages only for turns with a finite ``turn_reward_override`` (e.g. ``0.0``).
+
+    Other turns in the same trajectory keep their normal trajectory-level advantage unchanged.
+    For an overridden turn with effective reward $r_{\\text{ov}}$ belonging to prompt group ``uid``,
+    its group-relative override advantage uses the group mean $\\mu_{\\text{uid}}$ (and, when
+    ``norm_adv_by_std_in_grpo=True``, the bounded denominator
+    $\\sigma(\\text{group} \\cup \\{r_{\\text{ov}}\\})$ so tight or zero-variance groups can never
+    explode), clamped to ``[adv_floor, 0.0]`` (default ``[-1.0, 0.0]``) so a few invalid turns do
+    not dominate step ``grad_norm`` or trigger excessive clipping while still strictly blocking any
+    positive advantage. Taking ``min(adv_traj, bounded_override)`` preserves any stricter
+    full-trajectory penalty (e.g., zero-applied short-circuit).
+
+    Args:
+        scores (torch.Tensor): Scattered per-row trajectory advantages, shape ``(num_rows,)``.
+        final_data (DataProto): Session-level final rows passed through ``compute_advantage``.
+        row_to_local_index (list[int]): Mapping from batch row index to ``final_data`` session index.
+        turn_reward_override (torch.Tensor): Per-row float tensor (``NaN`` = normal turn, finite =
+            override effective reward for that single turn), shape ``(num_rows,)``.
+        norm_adv_by_std_in_grpo (bool): Whether GRPO std normalization is enabled.
+        adv_floor (float): Lower bound on the single-turn override advantage before taking
+            ``min`` with ``adv_traj``. Defaults to ``-1.0``.
+        metrics (dict[str, Any] | None): Optional metrics dictionary updated with override diagnostics.
+            Defaults to ``None``.
+
+    Returns:
+        torch.Tensor: Updated per-row scalar advantages of shape ``(num_rows,)``.
+    """
+    overrides = turn_reward_override.to(device=scores.device, dtype=scores.dtype).reshape(-1)
+    finite_mask = torch.isfinite(overrides)
+    num_rows = int(scores.numel())
+    num_overridden = int(finite_mask.sum().item())
+    if metrics is not None:
+        metrics["adv/turn_override_count"] = float(num_overridden)
+        metrics["adv/turn_override_frac"] = float(num_overridden) / float(max(num_rows, 1))
+    if num_overridden == 0:
+        return scores
+
+    session_rewards = final_data.batch["token_level_rewards"].sum(dim=-1).to(device=scores.device, dtype=scores.dtype)
+    final_uids = final_data.non_tensor_batch["uid"]
+    uid_to_rewards: dict[Any, list[torch.Tensor]] = defaultdict(list)
+    for local_idx, uid_val in enumerate(final_uids):
+        uid_to_rewards[uid_val].append(session_rewards[local_idx])
+
+    uid_to_group_tensor: dict[Any, torch.Tensor] = {
+        uid_val: torch.stack(vals) for uid_val, vals in uid_to_rewards.items()
+    }
+    uid_to_mean: dict[Any, torch.Tensor] = {
+        uid_val: vals.mean() for uid_val, vals in uid_to_group_tensor.items()
+    }
+
+    updated = scores.clone()
+    override_indices = torch.nonzero(finite_mask, as_tuple=False).reshape(-1).tolist()
+    applied_advs: list[float] = []
+    for row_idx in override_indices:
+        local_idx = row_to_local_index[row_idx]
+        uid_val = final_uids[local_idx]
+        group_vals = uid_to_group_tensor[uid_val]
+        group_mean = uid_to_mean[uid_val]
+        ov_val = overrides[row_idx]
+        if norm_adv_by_std_in_grpo:
+            extended = torch.cat([group_vals, ov_val.unsqueeze(0)], dim=0)
+            # Including the override value in the scale denominator bounds the standardized penalty
+            # even when clean trajectories in the group have near-zero variance.
+            denom = extended.std(unbiased=True) if extended.numel() > 1 else torch.ones_like(group_mean)
+            raw_adv = (ov_val - group_mean) / (denom + 1e-6)
+        else:
+            raw_adv = ov_val - group_mean
+        bounded_override = torch.clamp(raw_adv, min=adv_floor, max=0.0)
+        clamped = torch.minimum(scores[row_idx], bounded_override)
+        updated[row_idx] = clamped
+        applied_advs.append(float(clamped.item()))
+
+    if metrics is not None and applied_advs:
+        metrics["adv/turn_override_adv_mean"] = float(sum(applied_advs)) / float(len(applied_advs))
+    return updated
+
+
 def compute_advantage_for_multi_trajectories(
     data: DataProto,
     batch_keys: list[str],
@@ -154,6 +241,7 @@ def compute_advantage_for_multi_trajectories(
     num_repeat: int = 1,
     norm_adv_by_std_in_grpo: bool = True,
     config: Any = None,
+    metrics: dict[str, Any] | None = None,
 ) -> DataProto:
     """Compute GRPO advantages from each session's final output. For non-GRPO
     estimators, such as GAE, are delegated to the original compute_advantage() unchanged.
@@ -161,8 +249,9 @@ def compute_advantage_for_multi_trajectories(
     For GRPO, only the final output in each ``{uid}_{session_id}`` group participates
     in advantage computation, and the result is broadcast to the other outputs in
     the same session. Sessions whose AgentLoop returns ``None`` simply do not appear
-    in ``batch_keys``. Non-GRPO estimators, such as GAE, are delegated to the
-    original ``compute_advantage()`` unchanged.
+    in ``batch_keys``. If ``turn_reward_override`` is present in ``data.batch``, only
+    turns with finite override values receive the per-turn override advantage while
+    all normal turns in the same session keep their trajectory-level advantage.
     """
     if adv_estimator != core_algos.AdvantageEstimator.GRPO:
         return compute_advantage(
@@ -210,6 +299,15 @@ def compute_advantage_for_multi_trajectories(
 
     # scatter final scores to all rows in batch data
     scores = final_scores[row_to_local_index]
+    if "turn_reward_override" in data.batch.keys():
+        scores = _apply_turn_reward_overrides(
+            scores,
+            final_data=final_data,
+            row_to_local_index=row_to_local_index,
+            turn_reward_override=data.batch["turn_reward_override"],
+            norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            metrics=metrics,
+        )
     scores = scores.unsqueeze(-1) * data.batch["response_mask"]
 
     data.batch["advantages"] = scores

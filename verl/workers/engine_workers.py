@@ -15,6 +15,8 @@ import asyncio
 import functools
 import logging
 import os
+import sys
+import traceback
 from contextlib import nullcontext
 from copy import deepcopy
 from functools import partial
@@ -454,6 +456,34 @@ class TrainingWorker(Worker, DistProfilerExtension):
         return self.engine.load_checkpoint(local_path, hdfs_path, del_local_after_load)
 
 
+def _log_worker_stage_exception(stage: str, rank: int, exc: BaseException) -> None:
+    """Flush rank, GPU memory stats, and full traceback to stderr before Ray captures a worker exception.
+
+    Args:
+        stage (str): Worker method name (e.g. ``"update_actor"`` or ``"compute_log_prob"``).
+        rank (int): Distributed rank of the failing worker.
+        exc (BaseException): Exception caught on the worker.
+
+    Returns:
+        None: Writes diagnostic details directly to ``sys.stderr`` with ``flush=True``.
+    """
+    mem_str = "cuda=unavailable"
+    try:
+        if torch.cuda.is_available():
+            alloc_gb = torch.cuda.memory_allocated() / (1024**3)
+            res_gb = torch.cuda.memory_reserved() / (1024**3)
+            max_alloc_gb = torch.cuda.max_memory_allocated() / (1024**3)
+            mem_str = f"alloc={alloc_gb:.2f}GiB reserved={res_gb:.2f}GiB max_alloc={max_alloc_gb:.2f}GiB"
+    except Exception:
+        mem_str = "cuda=query_failed"
+    print(
+        f"[WorkerException][rank={rank}][{stage}] {type(exc).__name__}: {exc} ({mem_str})\n"
+        f"{traceback.format_exc()}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     """Hybrid worker that includes actor model, rollout and optional ref model.
     For standalone actor or rollout, use ActorWorker or BaseRollout respectively.
@@ -706,7 +736,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="blue", role="actor_compute_log_prob")
     @_with_routing_replay_flag(enabled=True)
     def compute_log_prob(self, data: TensorDict) -> TensorDict:
-        output = self.actor.infer_batch(data)
+        try:
+            output = self.actor.infer_batch(data)
+        except BaseException as exc:
+            _log_worker_stage_exception("compute_log_prob", self.rank, exc)
+            raise
 
         return output.cpu() if output is not None else None
 
@@ -716,7 +750,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="red", role="actor_update", scheduled=True)
     @_with_routing_replay_flag(enabled=True)
     def update_actor(self, data: TensorDict) -> TensorDict:
-        output = self.actor.train_mini_batch(data=data)
+        try:
+            output = self.actor.train_mini_batch(data=data)
+        except BaseException as exc:
+            _log_worker_stage_exception("update_actor", self.rank, exc)
+            raise
         return output.cpu() if output is not None else None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)

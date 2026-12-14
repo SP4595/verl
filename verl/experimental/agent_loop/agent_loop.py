@@ -158,6 +158,15 @@ class AgentLoopOutput(BaseModel):
             output["teacher_ids"] = teacher_ids
         if teacher_logprobs is not None:
             output["teacher_logprobs"] = teacher_logprobs
+        rollout_topk_ids = extra_fields.pop("rollout_topk_ids", None)
+        rollout_topk_logprobs = extra_fields.pop("rollout_topk_logprobs", None)
+        if rollout_topk_ids is not None:
+            output["rollout_topk_ids"] = torch.as_tensor(rollout_topk_ids, dtype=torch.int32)
+        if rollout_topk_logprobs is not None:
+            output["rollout_topk_logprobs"] = torch.as_tensor(rollout_topk_logprobs, dtype=torch.float32)
+        turn_reward_override = extra_fields.pop("turn_reward_override", None)
+        if turn_reward_override is not None:
+            output["turn_reward_override"] = torch.tensor(float(turn_reward_override), dtype=torch.float32)
         return output
 
 

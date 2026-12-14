@@ -96,6 +96,9 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             repetition_penalty=1.0,
             logprobs=config.calculate_log_probs,
         )
+        topk_logprobs = config.get("topk_logprobs", None)
+        if not validate and topk_logprobs is not None and int(topk_logprobs) > 0:
+            sampling_params["topk_logprobs"] = int(topk_logprobs)
 
         # override sampling params for validation
         if validate:

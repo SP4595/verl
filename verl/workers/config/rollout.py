@@ -217,6 +217,7 @@ class RolloutConfig(BaseConfig):
     engine_kwargs: dict = field(default_factory=dict)
 
     calculate_log_probs: bool = False
+    topk_logprobs: Optional[int] = None
 
     agent: AgentLoopConfig = field(default_factory=AgentLoopConfig)
 

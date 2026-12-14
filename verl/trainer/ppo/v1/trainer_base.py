@@ -1763,7 +1763,16 @@ class PPOTrainer(ABC):
 
     def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the advantage of the batch."""
-        fields = ["uid", "response_mask", "rm_scores", "rollout_log_probs", "old_log_probs", "ref_log_prob", "values"]
+        fields = [
+            "uid",
+            "response_mask",
+            "rm_scores",
+            "rollout_log_probs",
+            "old_log_probs",
+            "ref_log_prob",
+            "values",
+            "turn_reward_override",
+        ]
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
 
         response_mask = data["response_mask"]
@@ -1802,6 +1811,7 @@ class PPOTrainer(ABC):
             num_repeat=self.config.actor_rollout_ref.rollout.n,
             norm_adv_by_std_in_grpo=self.config.algorithm.get("norm_adv_by_std_in_grpo", True),
             config=self.config.algorithm,
+            metrics=metrics,
         )
 
         # 4. write nested advantages and returns back to TransferQueue
@@ -1876,10 +1886,21 @@ class PPOTrainer(ABC):
             if len(batch) % updates_per_step != 0:
                 raise ValueError(f"batch of {len(batch)} samples does not split into {updates_per_step} mini-batches")
             mini_batch_info = {"global_batch_size": len(batch) // updates_per_step, "num_mini_batch": updates_per_step}
+        rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+        score_centering = bool(rollout_corr_config is not None and rollout_corr_config.get("score_centering", False))
+        score_centering_rollout_is = (
+            rollout_corr_config.get("rollout_is", None) if rollout_corr_config is not None else None
+        )
+        score_centering_is_threshold = (
+            rollout_corr_config.get("rollout_is_threshold", 2.0) if rollout_corr_config is not None else 2.0
+        )
         extra_info = {
             "calculate_entropy": calculate_entropy,
             "distillation_use_topk": distillation_use_topk,
             "distillation_only": distillation_only,
+            "score_centering": score_centering,
+            "score_centering_rollout_is": score_centering_rollout_is,
+            "score_centering_is_threshold": score_centering_is_threshold,
             **mini_batch_info,
             "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,
             "seed": self.config.actor_rollout_ref.actor.data_loader_seed,

@@ -285,6 +285,9 @@ class FullyAsyncLLMServerClient(LLMServerClient):
         # must carry it forward explicitly or the consumer sees 0. Take the first
         # (initial-prompt) prefill's hit count, matching single-prefill semantics.
         num_cached_tokens = None
+        topk_ids_chunks: list[list[int]] = []
+        topk_logprobs_chunks: list[list[float]] = []
+        has_topk = False
 
         while True:
             # 1. generate tokens
@@ -303,6 +306,12 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             final_output.token_ids.extend(output.token_ids)
             if output.log_probs is not None:
                 final_output.log_probs.extend(output.log_probs)
+            chunk_topk_ids = output.extra_fields.get("rollout_topk_ids")
+            chunk_topk_lps = output.extra_fields.get("rollout_topk_logprobs")
+            if chunk_topk_ids is not None and chunk_topk_lps is not None:
+                has_topk = True
+                topk_ids_chunks.extend(chunk_topk_ids)
+                topk_logprobs_chunks.extend(chunk_topk_lps)
             # On partial rollout resume the model version may differ, so keep
             # existing routing and only append routing for newly generated tokens.
             if output.routed_experts is not None and len(output.token_ids) > 0:
@@ -348,6 +357,9 @@ class FullyAsyncLLMServerClient(LLMServerClient):
         final_output.extra_fields["min_global_steps"] = min_global_steps
         final_output.extra_fields["max_global_steps"] = max_global_steps
         final_output.extra_fields["num_cached_tokens"] = num_cached_tokens
+        if has_topk:
+            final_output.extra_fields["rollout_topk_ids"] = topk_ids_chunks
+            final_output.extra_fields["rollout_topk_logprobs"] = topk_logprobs_chunks
         return final_output
 
 

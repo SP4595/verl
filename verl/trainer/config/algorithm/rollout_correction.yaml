@@ -26,3 +26,6 @@ loss_type: ppo_clip
 
 # Batch normalize IS weights: false = raw weights, true = normalize to mean=1.0
 rollout_is_batch_normalize: false
+
+# Enable Top-K Score Centering (arXiv:2609.20807) additive drift correction in actor PPO loss.
+score_centering: false

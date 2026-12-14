@@ -111,6 +111,19 @@ def construct_minimal_padding_template(
     if teacher_logprobs is not None:
         template_sample["teacher_logprobs"] = teacher_logprobs.new_zeros((sequence_length, *teacher_logprobs.shape[1:]))
 
+    rollout_topk_ids = template_sample.get("rollout_topk_ids")
+    if rollout_topk_ids is not None:
+        template_sample["rollout_topk_ids"] = rollout_topk_ids.new_zeros((1, *rollout_topk_ids.shape[1:]))
+
+    rollout_topk_logprobs = template_sample.get("rollout_topk_logprobs")
+    if rollout_topk_logprobs is not None:
+        template_sample["rollout_topk_logprobs"] = rollout_topk_logprobs.new_full(
+            (1, *rollout_topk_logprobs.shape[1:]), float("-inf")
+        )
+
+    if "turn_reward_override" in template_sample:
+        template_sample["turn_reward_override"] = torch.tensor(float("nan"), dtype=torch.float32)
+
     # Update the fields and remove redundant parts
     template_sample.update(
         prompts=prompts,

@@ -217,6 +217,227 @@ class FusedLinearForPPOFunction(torch.autograd.Function):
         )
 
 
+def _fused_linear_for_ppo_topk_fwd(
+    hidden_states: torch.FloatTensor,
+    vocab_weights: torch.FloatTensor,
+    input_ids: torch.LongTensor,
+    topk_ids: torch.LongTensor,
+    temperature: float = 1.0,
+) -> tuple[torch.FloatTensor, torch.FloatTensor, torch.FloatTensor]:
+    """Chunk forward returning sampled log_probs, entropy, and top-K head log_probs in FP32.
+
+    Args:
+        hidden_states (torch.FloatTensor): Chunk hidden states of shape ``(chunk, hidden_dim)``.
+        vocab_weights (torch.FloatTensor): LM head weight of shape ``(vocab_size, hidden_dim)``.
+        input_ids (torch.LongTensor): Target token IDs of shape ``(chunk,)``.
+        topk_ids (torch.LongTensor): Top-K token IDs of shape ``(chunk, K)``; negative entries
+            mark prompt/padding positions and produce ``0.0`` head log-probs.
+        temperature (float): Logit scaling temperature. Defaults to ``1.0``.
+
+    Returns:
+        tuple[torch.FloatTensor, torch.FloatTensor, torch.FloatTensor]: ``(token_log_probs, entropy, head_log_probs)``
+            with shapes ``(chunk,)``, ``(chunk,)``, and ``(chunk, K)``.
+    """
+    logits = (hidden_states @ vocab_weights.t()) / temperature
+    orig_dtype = logits.dtype
+    logits = logits.to(torch.float32)
+
+    lse = torch.logsumexp(logits, dim=-1)
+    probs = torch.exp(logits - lse.unsqueeze(-1))
+    entropy = lse - torch.sum(probs * logits, dim=-1)
+
+    token_logits = logits.gather(-1, input_ids.unsqueeze(-1)).squeeze(-1)
+    token_log_probs = token_logits - lse
+
+    valid_topk = topk_ids >= 0
+    if valid_topk.any():
+        safe_topk = topk_ids.clamp(min=0)
+        gathered = logits.gather(-1, safe_topk) - lse.unsqueeze(-1)
+        head_log_probs = torch.where(valid_topk, gathered, torch.zeros_like(gathered))
+    else:
+        head_log_probs = torch.zeros(topk_ids.shape, device=logits.device, dtype=torch.float32)
+
+    return token_log_probs, entropy.to(orig_dtype), head_log_probs
+
+
+def _fused_linear_for_ppo_topk_bwd(
+    dlog_probs: Optional[torch.FloatTensor],
+    dentropy: Optional[torch.FloatTensor],
+    dhead_log_probs: Optional[torch.FloatTensor],
+    hidden_states: torch.FloatTensor,
+    vocab_weights: torch.FloatTensor,
+    input_ids: torch.LongTensor,
+    topk_ids: torch.LongTensor,
+    temperature: float = 1.0,
+) -> tuple[torch.FloatTensor, torch.FloatTensor]:
+    """Chunk backward accumulating gradients from log_probs, entropy, and top-K head_log_probs.
+
+    Args:
+        dlog_probs (Optional[torch.FloatTensor]): Upstream grad wrt ``log_probs`` of shape ``(chunk,)``.
+        dentropy (Optional[torch.FloatTensor]): Upstream grad wrt ``entropy`` of shape ``(chunk,)``.
+        dhead_log_probs (Optional[torch.FloatTensor]): Upstream grad wrt ``head_log_probs`` of shape ``(chunk, K)``.
+        hidden_states (torch.FloatTensor): Chunk hidden states of shape ``(chunk, hidden_dim)``.
+        vocab_weights (torch.FloatTensor): LM head weight of shape ``(vocab_size, hidden_dim)``.
+        input_ids (torch.LongTensor): Target token IDs of shape ``(chunk,)``.
+        topk_ids (torch.LongTensor): Top-K token IDs of shape ``(chunk, K)``; negative IDs ignored.
+        temperature (float): Logit scaling temperature. Defaults to ``1.0``.
+
+    Returns:
+        tuple[torch.FloatTensor, torch.FloatTensor]: ``(dhidden_states, dvocab_weights)``.
+    """
+    logits = (hidden_states @ vocab_weights.t()) / temperature
+    orig_dtype = logits.dtype
+    logits = logits.to(torch.float32)
+
+    lse = torch.logsumexp(logits, dim=-1, keepdim=True)
+    probs = torch.exp(logits - lse)
+    dlogits = torch.zeros_like(logits)
+
+    if dlog_probs is not None:
+        dlp = dlog_probs.to(torch.float32).unsqueeze(-1)
+        dlogits.scatter_add_(-1, input_ids.unsqueeze(-1), dlp)
+        dlogits -= dlp * probs
+
+    if dhead_log_probs is not None:
+        valid_topk = topk_ids >= 0
+        if valid_topk.any():
+            dh = torch.where(valid_topk, dhead_log_probs.to(torch.float32), torch.zeros_like(dhead_log_probs, dtype=torch.float32))
+            dlogits.scatter_add_(-1, topk_ids.clamp(min=0), dh)
+            dlogits -= dh.sum(dim=-1, keepdim=True) * probs
+
+    if dentropy is not None:
+        log_probs_full = logits - lse
+        entropy = lse.squeeze(-1) - torch.sum(probs * logits, dim=-1)
+        dlogits += probs * (log_probs_full + entropy.unsqueeze(-1)) * (-dentropy.to(torch.float32).unsqueeze(-1))
+
+    dlogits = dlogits.to(orig_dtype) / temperature
+    dhidden_states = dlogits @ vocab_weights
+    dvocab_weights = dlogits.t() @ hidden_states
+    return dhidden_states, dvocab_weights
+
+
+class FusedLinearForPPOWithTopKFunction(torch.autograd.Function):
+    """Chunked LM head autograd Function computing sampled log_probs, entropy, and top-K head_log_probs."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.FloatTensor,
+        vocab_weights: torch.FloatTensor,
+        input_ids: torch.LongTensor,
+        topk_ids: torch.LongTensor,
+        temperature: float = 1.0,
+        chunk_size: int = 512,
+    ) -> tuple[torch.FloatTensor, torch.FloatTensor, torch.FloatTensor]:
+        ctx.set_materialize_grads(False)
+        orig_ndim = hidden_states.ndim
+        assert orig_ndim in (2, 3), f"Invalid hidden_states shape, received {hidden_states.shape}"
+
+        orig_batch_size = -1
+        if orig_ndim == 3:
+            assert input_ids.ndim == 2, f"input_ids shape doesn't match, {hidden_states.shape} {input_ids.shape}"
+            assert topk_ids.ndim == 3, f"topk_ids shape doesn't match, {hidden_states.shape} {topk_ids.shape}"
+            orig_batch_size = hidden_states.shape[0]
+            hidden_req = hidden_states.requires_grad
+            hidden_states = hidden_states.flatten(0, 1)
+            hidden_states.requires_grad_(hidden_req)
+            input_ids = input_ids.flatten(0, 1)
+            topk_ids = topk_ids.flatten(0, 1)
+
+        total_tokens = hidden_states.shape[0]
+        k_width = topk_ids.shape[-1]
+        output_requires_grad = hidden_states.requires_grad or vocab_weights.requires_grad
+        log_probs = torch.zeros(total_tokens, device=hidden_states.device, dtype=torch.float32, requires_grad=output_requires_grad)
+        entropy = hidden_states.new_zeros(total_tokens, requires_grad=output_requires_grad)
+        head_log_probs = torch.zeros(
+            (total_tokens, k_width), device=hidden_states.device, dtype=torch.float32, requires_grad=output_requires_grad
+        )
+
+        for chunk_start in range(0, total_tokens, chunk_size):
+            chunk_end = min(chunk_start + chunk_size, total_tokens)
+            c_lp, c_ent, c_head = _fused_linear_for_ppo_topk_fwd(
+                hidden_states=hidden_states[chunk_start:chunk_end],
+                vocab_weights=vocab_weights,
+                input_ids=input_ids[chunk_start:chunk_end],
+                topk_ids=topk_ids[chunk_start:chunk_end],
+                temperature=temperature,
+            )
+            log_probs[chunk_start:chunk_end] = c_lp
+            entropy[chunk_start:chunk_end] = c_ent
+            head_log_probs[chunk_start:chunk_end] = c_head
+
+        if orig_ndim == 3:
+            log_probs = log_probs.view(orig_batch_size, -1)
+            entropy = entropy.view(orig_batch_size, -1)
+            head_log_probs = head_log_probs.view(orig_batch_size, -1, k_width)
+
+        ctx.save_for_backward(hidden_states, vocab_weights, input_ids, topk_ids)
+        ctx.orig_batch_size = orig_batch_size
+        ctx.orig_ndim = orig_ndim
+        ctx.temperature = temperature
+        ctx.chunk_size = chunk_size
+        return log_probs, entropy, head_log_probs
+
+    @staticmethod
+    def backward(
+        ctx,
+        dlog_probs: Optional[torch.FloatTensor],
+        dentropy: Optional[torch.FloatTensor],
+        dhead_log_probs: Optional[torch.FloatTensor],
+    ):
+        assert dlog_probs is not None or dentropy is not None or dhead_log_probs is not None
+        hidden_states, vocab_weights, input_ids, topk_ids = ctx.saved_tensors
+        orig_batch_size = ctx.orig_batch_size
+        orig_ndim = ctx.orig_ndim
+        temperature = ctx.temperature
+        chunk_size = ctx.chunk_size
+
+        if orig_ndim == 3:
+            if dlog_probs is not None:
+                dlog_probs = dlog_probs.flatten()
+            if dentropy is not None:
+                dentropy = dentropy.flatten()
+            if dhead_log_probs is not None:
+                dhead_log_probs = dhead_log_probs.flatten(0, 1)
+
+        total_tokens = hidden_states.shape[0]
+        dhidden_states = torch.zeros_like(hidden_states) if hidden_states.requires_grad else None
+        dvocab_weights = torch.zeros_like(vocab_weights) if vocab_weights.requires_grad else None
+
+        for chunk_start in range(0, total_tokens, chunk_size):
+            chunk_end = min(chunk_start + chunk_size, total_tokens)
+            c_dlp = dlog_probs[chunk_start:chunk_end] if dlog_probs is not None else None
+            c_dent = dentropy[chunk_start:chunk_end] if dentropy is not None else None
+            c_dhead = dhead_log_probs[chunk_start:chunk_end] if dhead_log_probs is not None else None
+
+            # Skip prompt/padding chunks where all upstream gradients are identically zero.
+            has_lp = c_dlp is not None and bool(torch.any(c_dlp != 0).item())
+            has_ent = c_dent is not None and bool(torch.any(c_dent != 0).item())
+            has_head = c_dhead is not None and bool(torch.any(c_dhead != 0).item())
+            if not (has_lp or has_ent or has_head):
+                continue
+
+            h_grad, w_grad = _fused_linear_for_ppo_topk_bwd(
+                dlog_probs=c_dlp if has_lp else None,
+                dentropy=c_dent if has_ent else None,
+                dhead_log_probs=c_dhead if has_head else None,
+                hidden_states=hidden_states[chunk_start:chunk_end],
+                vocab_weights=vocab_weights,
+                input_ids=input_ids[chunk_start:chunk_end],
+                topk_ids=topk_ids[chunk_start:chunk_end],
+                temperature=temperature,
+            )
+            if dhidden_states is not None:
+                dhidden_states[chunk_start:chunk_end] += h_grad
+            if dvocab_weights is not None:
+                dvocab_weights += w_grad
+
+        if orig_ndim == 3 and dhidden_states is not None:
+            dhidden_states = dhidden_states.view(orig_batch_size, -1, hidden_states.shape[-1])
+
+        return (dhidden_states, dvocab_weights, None, None, None, None)
+
+
 class FusedLinearForPPO(torch.nn.Module):
     def __init__(self, chunk_size: int = 512, impl_backend: str = "torch"):
         super().__init__()
@@ -234,6 +455,22 @@ class FusedLinearForPPO(torch.nn.Module):
         temperature: float = 1.0,
     ) -> tuple[torch.FloatTensor, torch.FloatTensor]:
         input_ids = input_ids.to(torch.int64)
+        from verl.trainer.ppo.score_centering import get_active_score_centering_context
+
+        sc_ctx = get_active_score_centering_context()
+        if sc_ctx is not None:
+            topk_ids = sc_ctx.topk_ids.to(device=hidden_states.device, dtype=torch.int64)
+            log_probs, entropy, head_log_probs = FusedLinearForPPOWithTopKFunction.apply(
+                hidden_states,
+                vocab_weights,
+                input_ids,
+                topk_ids,
+                temperature,
+                self.chunk_size,
+            )
+            sc_ctx.head_log_probs = head_log_probs
+            return log_probs, entropy
+
         if self.impl_backend == "torch" or _LIGER_FUSED_LINEAR_SCALED_CROSS_ENTROPY is None:
             return FusedLinearForPPOFunction.apply(
                 hidden_states,

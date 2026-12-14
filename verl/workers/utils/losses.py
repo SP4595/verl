@@ -17,6 +17,7 @@ import torch
 from tensordict import TensorDict
 
 from verl.trainer.ppo.core_algos import agg_loss, compute_value_loss, get_policy_loss_fn, kl_penalty
+from verl.trainer.ppo.score_centering import compute_score_centering_loss
 from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.metric import AggregationType, Metric
@@ -83,12 +84,19 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     metrics = {}
 
     # select fields and convert to padded tensor
+    raw_data = data
+    score_centering_enabled = bool(tu.get_non_tensor_data(data=raw_data, key="score_centering", default=False))
+    if not score_centering_enabled and hasattr(config, "policy_loss"):
+        rc_cfg = config.policy_loss.get("rollout_correction", None)
+        if rc_cfg is not None:
+            score_centering_enabled = bool(rc_cfg.get("score_centering", False))
+
     fields = ["response_mask", "old_log_probs", "advantages"]
-    if "rollout_is_weights" in data:
+    if "rollout_is_weights" in raw_data:
         fields.append("rollout_is_weights")
-    if "ref_log_prob" in data:
+    if "ref_log_prob" in raw_data:
         fields.append("ref_log_prob")
-    data = data.select(*fields).to_padded_tensor()
+    data = raw_data.select(*fields).to_padded_tensor()
 
     response_mask = data["response_mask"].to(bool)
     # compute policy loss
@@ -118,6 +126,44 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     metrics.update(pg_metrics)
     metrics["actor/pg_loss"] = Metric(value=pg_loss, aggregation=metric_aggregation)
     policy_loss = pg_loss
+
+    # Optional Top-K Score Centering additive drift correction (arXiv:2609.20807)
+    if score_centering_enabled:
+        if "head_log_probs" not in model_output:
+            raise RuntimeError("score_centering=True requires model_output['head_log_probs'] from the actor forward pass.")
+        if "rollout_topk_logprobs" not in raw_data:
+            raise RuntimeError("score_centering=True requires 'rollout_topk_logprobs' in the actor batch.")
+        train_head_logp = no_padding_2_padding(model_output["head_log_probs"], raw_data)
+        raw_samp_head = raw_data["rollout_topk_logprobs"]
+        if raw_samp_head.is_nested:
+            max_resp_len = int(response_mask.shape[1])
+            k_width = int(raw_samp_head.values().shape[-1])
+            samp_head_logp = raw_samp_head.to_padded_tensor(
+                padding=float("-inf"),
+                output_size=(response_mask.shape[0], max_resp_len, k_width),
+            )
+        else:
+            samp_head_logp = raw_samp_head
+        sc_rollout_is = tu.get_non_tensor_data(data=raw_data, key="score_centering_rollout_is", default=None)
+        sc_is_threshold = tu.get_non_tensor_data(data=raw_data, key="score_centering_is_threshold", default=2.0)
+        if sc_rollout_is is None and rollout_is_weights is not None and hasattr(config, "policy_loss"):
+            rc_cfg = config.policy_loss.get("rollout_correction", None)
+            if rc_cfg is not None:
+                sc_rollout_is = rc_cfg.get("rollout_is", None)
+                sc_is_threshold = rc_cfg.get("rollout_is_threshold", 2.0)
+        sc_loss, sc_metrics = compute_score_centering_loss(
+            train_head_logp=train_head_logp,
+            samp_head_logp=samp_head_logp,
+            advantages=advantages,
+            response_mask=response_mask,
+            loss_agg_mode=loss_agg_mode,
+            global_batch_info=config.global_batch_info,
+            rollout_is=sc_rollout_is,
+            rollout_is_threshold=sc_is_threshold,
+        )
+        policy_loss = policy_loss + sc_loss
+        metrics["actor/sc_loss"] = Metric(value=sc_loss, aggregation=metric_aggregation)
+        metrics.update(Metric.from_dict(sc_metrics, aggregation=AggregationType.MEAN))
 
     # add entropy loss
     if entropy is not None:

@@ -24,6 +24,7 @@ from typing import Callable, ContextManager, Optional
 
 import torch
 import torch.distributed
+import torch.nn.functional as F
 from peft import LoraConfig, TaskType, get_peft_model
 from tensordict import TensorDict
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
@@ -33,12 +34,13 @@ from torch.distributed.tensor import DTensor
 import verl.utils.torch_functional as verl_F
 from verl.models.transformers.monkey_patch import apply_monkey_patch
 from verl.trainer.config import CheckpointConfig
+from verl.trainer.ppo.score_centering import build_packed_topk_ids, score_centering_fused_context
 from verl.utils import tensordict_utils as tu
 from verl.utils.activation_offload import enable_activation_offloading
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.debug import log_gpu_memory_usage
-from verl.utils.device import get_device_id, get_device_name
+from verl.utils.device import get_device_id, get_device_name, get_torch_device
 from verl.utils.fsdp_utils import (
     CPUOffloadPolicy,
     FSDPModule,
@@ -66,6 +68,7 @@ from verl.utils.torch_functional import logprobs_from_logits
 from verl.utils.ulysses import (
     gather_outputs_and_unpad,
     get_ulysses_sequence_parallel_group,
+    get_ulysses_sequence_parallel_rank,
     set_ulysses_sequence_parallel_group,
     ulysses_pad,
     ulysses_pad_and_slice_inputs,
@@ -738,6 +741,10 @@ class FSDPEngine(BaseEngine):
         tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
 
+        if not forward_only:
+            # Release stale PyTorch allocator fragments between steps without touching resident weights/optimizer.
+            get_torch_device().empty_cache()
+
         micro_batches, indices = prepare_micro_batches(
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
         )
@@ -1144,6 +1151,39 @@ class EngineTrainModeCtx(BaseEngineCtx):
         super().__exit__(exc_type, exc_value, traceback)
 
 
+def _gather_head_logprobs_chunked(
+    logits_rmpad: torch.Tensor,
+    topk_ids_rmpad: torch.Tensor,
+    chunk_size: int = 512,
+) -> torch.Tensor:
+    """Gather float32 top-K log-probabilities from unpadded logits without full-vocab log_softmax.
+
+    Args:
+        logits_rmpad (torch.Tensor): Temperature-scaled logits of shape ``(num_tokens, vocab_size)``.
+        topk_ids_rmpad (torch.Tensor): Top-K token IDs of shape ``(num_tokens, K)`` with ``-1`` on
+            prompt/padding tokens.
+        chunk_size (int): Number of tokens processed per chunk. Defaults to ``512``.
+
+    Returns:
+        torch.Tensor: Float32 head log-probabilities of shape ``(num_tokens, K)``.
+    """
+    num_tokens = int(logits_rmpad.shape[0])
+    k_width = int(topk_ids_rmpad.shape[-1])
+    chunks: list[torch.Tensor] = []
+    for start in range(0, num_tokens, chunk_size):
+        end = min(start + chunk_size, num_tokens)
+        ids_c = topk_ids_rmpad[start:end]
+        valid = ids_c >= 0
+        if not valid.any():
+            chunks.append(torch.zeros((end - start, k_width), device=logits_rmpad.device, dtype=torch.float32))
+            continue
+        logits_c = logits_rmpad[start:end].float()
+        lse = torch.logsumexp(logits_c, dim=-1, keepdim=True)
+        gathered = logits_c.gather(-1, ids_c.clamp(min=0)) - lse
+        chunks.append(torch.where(valid, gathered, torch.zeros_like(gathered)))
+    return torch.cat(chunks, dim=0)
+
+
 @EngineRegistry.register(model_type="language_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])
 class FSDPEngineWithLMHead(FSDPEngine):
     def prepare_model_inputs(self, micro_batch: TensorDict):
@@ -1255,6 +1295,23 @@ class FSDPEngineWithLMHead(FSDPEngine):
             output_args["input_ids_rmpad_rolled"] = input_ids_rmpad_rolled
             output_args["temperature_rmpad"] = temperature_rmpad
 
+            score_centering = bool(tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False))
+            if score_centering and "rollout_topk_ids" in micro_batch:
+                packed_topk = build_packed_topk_ids(
+                    rollout_topk_ids=micro_batch["rollout_topk_ids"],
+                    prompts=micro_batch["prompts"],
+                    responses=micro_batch["responses"],
+                    total_nnz=int(input_ids.values().shape[0]),
+                ).unsqueeze(0)
+                if static_pad_size:
+                    packed_topk = F.pad(packed_topk, (0, 0, 0, static_pad_size), value=-1)
+                if self.use_ulysses_sp:
+                    if sp_pad_size:
+                        packed_topk = F.pad(packed_topk, (0, 0, 0, sp_pad_size), value=-1)
+                    sp_rank = get_ulysses_sequence_parallel_rank()
+                    packed_topk = packed_topk.chunk(self.ulysses_sequence_parallel_size, dim=1)[sp_rank].contiguous()
+                output_args["score_centering_topk_ids"] = packed_topk
+
             # only pass input_ids and position_ids to enable flash_attn_varlen
 
             model_inputs = {
@@ -1288,6 +1345,14 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 output_args["input_ids_rmpad_rolled"] = input_ids_rmpad_rolled
                 # we store the per sample temperature
                 output_args["temperature"] = temperature
+                score_centering = bool(tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False))
+                if score_centering and "rollout_topk_ids" in micro_batch:
+                    output_args["score_centering_topk_ids"] = build_packed_topk_ids(
+                        rollout_topk_ids=micro_batch["rollout_topk_ids"],
+                        prompts=micro_batch["prompts"],
+                        responses=micro_batch["responses"],
+                        total_nnz=int(input_ids.values().shape[0]),
+                    )
 
                 input_ids = torch.nested.to_padded_tensor(
                     input_ids, padding=pad_token_id, output_size=(batch_size, max_seq_len)
@@ -1382,6 +1447,14 @@ class FSDPEngineWithLMHead(FSDPEngine):
                             v = getattr(aux_outputs, field_name).squeeze(0)
                             v = self._gather_and_unpad_packed(v, output_args["pad_size"])
                             model_output[field_name] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
+
+                sc_head_lp = output_args.get("score_centering_head_log_probs")
+                if sc_head_lp is not None:
+                    sc_head_lp_2d = sc_head_lp.squeeze(0)
+                    sc_head_lp_2d = self._gather_and_unpad_packed(sc_head_lp_2d, output_args["pad_size"])
+                    model_output["head_log_probs"] = torch.nested.nested_tensor_from_jagged(
+                        sc_head_lp_2d, input_ids.offsets()
+                    )
             else:
                 logits_rmpad = output.logits.squeeze(0)  # (total_nnz, vocab_size)
                 # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
@@ -1427,8 +1500,18 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 if not distillation_only:
                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
                     inplace_backward = True
-                    if calculate_entropy:
+                    sc_topk_ids = output_args.get("score_centering_topk_ids")
+                    if calculate_entropy or sc_topk_ids is not None:
                         inplace_backward = False
+                    if sc_topk_ids is not None:
+                        sc_head_lp_2d = _gather_head_logprobs_chunked(
+                            logits_rmpad=logits_rmpad,
+                            topk_ids_rmpad=sc_topk_ids.squeeze(0),
+                        )
+                        sc_head_lp_2d = self._gather_and_unpad_packed(sc_head_lp_2d, output_args["pad_size"])
+                        model_output["head_log_probs"] = torch.nested.nested_tensor_from_jagged(
+                            sc_head_lp_2d, input_ids.offsets()
+                        )
                     log_probs = logprobs_from_logits(
                         logits=logits_rmpad,
                         labels=input_ids_rmpad_rolled,
@@ -1523,6 +1606,15 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
                     log_probs = None
                     if not distillation_only:
+                        sc_topk_ids = output_args.get("score_centering_topk_ids")
+                        if sc_topk_ids is not None:
+                            sc_head_lp_2d = _gather_head_logprobs_chunked(
+                                logits_rmpad=logits_rmpad,
+                                topk_ids_rmpad=sc_topk_ids,
+                            )
+                            model_output["head_log_probs"] = torch.nested.nested_tensor_from_jagged(
+                                sc_head_lp_2d, cu_seqlens
+                            )
                         log_probs = logprobs_from_logits(logits=logits_rmpad, labels=input_ids_rmpad_rolled)
 
                     # (bsz, j1), for each sample, length of each sample: [real_prompt_length + real_response_length]
@@ -1566,11 +1658,17 @@ class FSDPEngineWithLMHead(FSDPEngine):
             if autocast_dtype == torch.float32
             else torch.autocast(device_type=device_name, dtype=autocast_dtype)
         )
-        with autocast_ctx:
+        if forward_only:
+            output_args.pop("score_centering_topk_ids", None)
+        sc_topk_ids = output_args.get("score_centering_topk_ids")
+        with autocast_ctx, score_centering_fused_context(sc_topk_ids) as sc_ctx:
             raw_output = self.module(
                 **model_inputs,
                 use_cache=False,
             )  # prevent model thinks we are generating
+
+            if sc_ctx is not None and sc_ctx.head_log_probs is not None:
+                output_args["score_centering_head_log_probs"] = sc_ctx.head_log_probs
 
             model_output = self.prepare_model_outputs(
                 output=raw_output, output_args=output_args, micro_batch=micro_batch, logits_processor_func=loss_function

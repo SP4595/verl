@@ -46,6 +46,44 @@ def get_random_string(length: int) -> str:
     return "".join(random.choice(letters_digits) for _ in range(length))
 
 
+def _ray_get_fail_fast(refs: Any) -> Any:
+    """Resolve a list of Ray ``ObjectRef`` handles in completion order so any worker exception surfaces immediately.
+
+    ``ray.get([ref0, ref1, ...])`` blocks until every ref finishes and then raises the first error
+    in index order. In distributed NCCL jobs, if rank 1 fails while rank 0 is waiting on an
+    ``all_reduce``, plain ``ray.get`` hangs for the entire NCCL watchdog timeout (30 min) and then
+    overwrites rank 1's traceback with rank 0's ``ActorDiedError``. Polling with ``ray.wait``
+    raises the failing rank's original exception immediately while preserving output ordering.
+
+    Args:
+        refs (Any): Single ``ray.ObjectRef`` or list of ``ray.ObjectRef`` objects returned by
+            worker-group dispatch.
+
+    Returns:
+        Any: Resolved values in the same order and container shape as ``refs``.
+    """
+    if not isinstance(refs, list) or len(refs) <= 1 or not all(isinstance(r, ray.ObjectRef) for r in refs):
+        return ray.get(refs)
+
+    ref_to_indices: dict[Any, list[int]] = {}
+    pending: list[Any] = []
+    for idx, ref in enumerate(refs):
+        if ref not in ref_to_indices:
+            ref_to_indices[ref] = [idx]
+            pending.append(ref)
+        else:
+            ref_to_indices[ref].append(idx)
+
+    results: list[Any] = [None] * len(refs)
+    while pending:
+        ready, pending = ray.wait(pending, num_returns=1)
+        for ref in ready:
+            value = ray.get(ref)
+            for idx in ref_to_indices[ref]:
+                results[idx] = value
+    return results
+
+
 def func_generator(self, method_name, dispatch_fn, collect_fn, execute_fn, blocking):
     class Functor:
         def __call__(this, *args, **kwargs):
@@ -53,7 +91,7 @@ def func_generator(self, method_name, dispatch_fn, collect_fn, execute_fn, block
             padding_count = kwargs.pop(_padding_size_key, 0)
             output = execute_fn(method_name, *args, **kwargs)
             if blocking:
-                output = ray.get(output)
+                output = _ray_get_fail_fast(output)
             output = collect_fn(self, output)
             if padding_count > 0:
                 if isinstance(output, DataProto):

@@ -180,8 +180,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             self.current_mode = HybridEngineMode.TRAINER
             logger.info(
                 "[V1SepAsync] hybrid replicas disabled (actor_rollout_ref.hybrid_engine=False): "
-                f"rollout served by {len(self.standalone_server_manager.get_replicas())} standalone replicas only",
-                flush=True,
+                f"rollout served by {len(self.standalone_server_manager.get_replicas())} standalone replicas only"
             )
 
     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
@@ -196,7 +195,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         """
         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
         bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
-        if bypass_recomputing_logprobs:
+        if bypass_recomputing_logprobs or self.parameter_sync_step <= 1:
             return super()._compute_old_log_prob(batch, metrics)
 
         if self.local_trigger_step == 0:

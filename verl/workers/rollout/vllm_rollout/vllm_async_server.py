@@ -286,6 +286,9 @@ class vLLMHttpServer:
         # 1. setup vllm serve cli args
         engine_kwargs = self.config.get("engine_kwargs", {}).get(self._get_engine_kwargs_key(), {}) or {}
         engine_kwargs = {key: val for key, val in engine_kwargs.items() if val is not None}
+        topk_logprobs_cfg = self.config.get("topk_logprobs", None)
+        if topk_logprobs_cfg is not None and int(topk_logprobs_cfg) > 0:
+            engine_kwargs["max_logprobs"] = max(int(engine_kwargs.get("max_logprobs", 20)), int(topk_logprobs_cfg))
         if self.config.get("limit_images", None):  # support for multi-image data
             engine_kwargs["limit_mm_per_prompt"] = {"image": self.config.get("limit_images")}
 
@@ -619,7 +622,14 @@ class vLLMHttpServer:
         assert 1 <= max_tokens <= max_possible_tokens, (
             f"max_tokens {max_tokens} not in valid range [1, {max_possible_tokens}]"
         )
-        sampling_params["logprobs"] = 0 if sampling_params.pop("logprobs", False) else None
+        topk_logprobs = sampling_params.pop("topk_logprobs", None)
+        want_logprobs = sampling_params.pop("logprobs", False)
+        if topk_logprobs is not None and int(topk_logprobs) > 0:
+            topk_k = int(topk_logprobs)
+            sampling_params["logprobs"] = topk_k
+        else:
+            topk_k = 0
+            sampling_params["logprobs"] = 0 if want_logprobs else None
         sampling_params.setdefault("repetition_penalty", self.config.get("repetition_penalty", 1.0))
         sampling_params.setdefault("ignore_eos", self.config.get("ignore_eos", False))
         # Inject per-request seed for deterministic sampling when full_determinism is enabled.
@@ -710,7 +720,23 @@ class vLLMHttpServer:
         token_ids = final_res.outputs[0].token_ids
         log_probs = None
         if sampling_params.logprobs is not None:
-            log_probs = [logprobs[token_ids[i]].logprob for i, logprobs in enumerate(final_res.outputs[0].logprobs)]
+            raw_logprobs = final_res.outputs[0].logprobs
+            log_probs = [step_lps[token_ids[i]].logprob for i, step_lps in enumerate(raw_logprobs)]
+            if topk_k > 0:
+                topk_ids_rows: list[list[int]] = []
+                topk_lp_rows: list[list[float]] = []
+                for step_lps in raw_logprobs:
+                    ranked = sorted(step_lps.items(), key=lambda kv: kv[1].logprob, reverse=True)[:topk_k]
+                    ids_row = [int(tid) for tid, _ in ranked]
+                    lps_row = [float(lp_obj.logprob) for _, lp_obj in ranked]
+                    if len(ids_row) < topk_k:
+                        pad_n = topk_k - len(ids_row)
+                        ids_row.extend([0] * pad_n)
+                        lps_row.extend([float("-inf")] * pad_n)
+                    topk_ids_rows.append(ids_row)
+                    topk_lp_rows.append(lps_row)
+                extra_fields["rollout_topk_ids"] = topk_ids_rows
+                extra_fields["rollout_topk_logprobs"] = topk_lp_rows
 
         routed_experts = None
         if self.config.enable_rollout_routing_replay:
