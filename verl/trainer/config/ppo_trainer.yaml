@@ -258,6 +258,12 @@ trainer:
       # part is rounded down to a whole number of gen_batch_size chunks.
       num_warmup_batches: 1
 
+      # [memdata patch 2026-12-15] When True (requires num_warmup_batches >= 1), defer
+      # submitting the next step's batch from prepare_step() to on_sample_end(), giving
+      # strict 1-step-off pipelining where rollout+reward overlap 100% with training
+      # without ever queuing more than 1 batch in flight.
+      submit_after_sample: false
+
       # Frequency of parameter synchronization between trainer and rollout
       parameter_sync_step: 4
 

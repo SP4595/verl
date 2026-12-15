@@ -51,6 +51,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
     # Default for instances that bypass __init__ (e.g. test stubs): hybrid
     # replicas are enabled unless actor_rollout_ref.hybrid_engine=False.
     _enable_hybrid_replicas = True
+    _submit_after_sample = False
 
     def __init__(self, config: DictConfig):
         train_batch_size = config.data.train_batch_size
@@ -80,6 +81,13 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         # exclusively by the standalone rollout pool (v0 fully-async semantics).
         # Read by PPOTrainer._setup() (triggered by init()).
         self._enable_hybrid_replicas = bool(config.actor_rollout_ref.get("hybrid_engine", True))
+        self._submit_after_sample = bool(config.trainer.v1.separate_async.get("submit_after_sample", False))
+        if self._submit_after_sample:
+            num_warmup = config.trainer.v1.separate_async.get("num_warmup_batches", 0)
+            assert num_warmup >= 1, (
+                "trainer.v1.separate_async.submit_after_sample=True requires "
+                f"num_warmup_batches >= 1 so step 1 has prompts to sample, got {num_warmup}"
+            )
 
         super().__init__(config)
 
@@ -268,9 +276,18 @@ class PPOTrainerSeparateAsync(PPOTrainer):
 
     def on_sample_end(self):
         self._step_sample_wait_seconds += time.perf_counter() - self._sample_start
+        # [memdata patch 2026-12-15] Strict 1-step-off pipelining: submit the next step's
+        # batch immediately after sampling finishes so rollout+reward overlap 100% with
+        # old_log_prob + update_actor while keeping <= 1 batch in flight at all times.
+        if (
+            self._submit_after_sample
+            and self.local_trigger_step == 0
+            and self.global_steps < self.total_training_steps
+        ):
+            self._add_batch_to_generate()
 
     def prepare_step(self) -> dict:
-        metrics = super().prepare_step()
+        metrics = {} if self._submit_after_sample else super().prepare_step()
         metrics.update(self._wait_for_sampleable_and_switch())
         return metrics
 
