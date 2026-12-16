@@ -95,6 +95,47 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 device_name = get_device_name()
 
+_DEFAULT_ALLOCATOR_FRAGMENTATION_GAP_BYTES: int = 12 * 1024**3
+
+
+def _maybe_release_fragmented_cuda_cache(
+    gap_threshold_bytes: int = _DEFAULT_ALLOCATOR_FRAGMENTATION_GAP_BYTES,
+) -> bool:
+    """Release cached allocator blocks when reserved-minus-allocated gap exceeds a threshold.
+
+    Prevents ``PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:512`` (required by IB GPUDirect RDMA)
+    from accumulating unsplit ``>512 MiB`` cached segments across hundreds of micro-batches until
+    ``memory_reserved`` hits the physical VRAM wall and causes per-kernel allocator stalls.
+
+    Args:
+        gap_threshold_bytes (int): Minimum ``memory_reserved - memory_allocated`` byte gap required
+            to invoke ``empty_cache()``. Must be a positive integer. Defaults to ``12 * 1024**3``
+            (12 GiB).
+
+    Returns:
+        bool: ``True`` if ``empty_cache()`` was called, ``False`` otherwise.
+
+    Raises:
+        ValueError: If ``gap_threshold_bytes`` is not a positive integer.
+
+    Notes:
+        Safe no-op on devices without ``memory_reserved``/``memory_allocated`` (e.g. CPU tests).
+        Does not alter any tensor values, gradients, or optimizer state.
+    """
+    if isinstance(gap_threshold_bytes, bool) or not isinstance(gap_threshold_bytes, int) or gap_threshold_bytes <= 0:
+        raise ValueError(f"gap_threshold_bytes must be a positive int, got {gap_threshold_bytes!r}")
+    dev = get_torch_device()
+    if not (hasattr(dev, "memory_reserved") and hasattr(dev, "memory_allocated")):
+        return False
+    if hasattr(dev, "is_available") and not dev.is_available():
+        return False
+    reserved: int = int(dev.memory_reserved())
+    allocated: int = int(dev.memory_allocated())
+    if reserved - allocated >= gap_threshold_bytes:
+        dev.empty_cache()
+        return True
+    return False
+
 
 def _is_scalar_unit_temperature(temperature) -> bool:
     """Return whether a host scalar temperature makes scaling a no-op."""
@@ -787,6 +828,7 @@ class FSDPEngine(BaseEngine):
                         meta_info.pop("model_output", None)
 
             output_lst.append(meta_info)
+            _maybe_release_fragmented_cuda_cache()
 
         # postprocess and return
         return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
@@ -868,7 +910,6 @@ class FSDPEngine(BaseEngine):
             return
 
         device_name = get_device_name()
-
         assert device in (device_name, "cpu")
         if device == device_name:
             if model:
