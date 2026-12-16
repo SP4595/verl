@@ -34,7 +34,11 @@ from torch.distributed.tensor import DTensor
 import verl.utils.torch_functional as verl_F
 from verl.models.transformers.monkey_patch import apply_monkey_patch
 from verl.trainer.config import CheckpointConfig
-from verl.trainer.ppo.score_centering import build_packed_topk_ids, score_centering_fused_context
+from verl.trainer.ppo.score_centering import (
+    build_packed_response_mask,
+    build_packed_topk_ids,
+    score_centering_fused_context,
+)
 from verl.utils import tensordict_utils as tu
 from verl.utils.activation_offload import enable_activation_offloading
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
@@ -1312,6 +1316,33 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     packed_topk = packed_topk.chunk(self.ulysses_sequence_parallel_size, dim=1)[sp_rank].contiguous()
                 output_args["score_centering_topk_ids"] = packed_topk
 
+            distillation_use_topk = bool(tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False))
+            calculate_sum_pi_squared = bool(
+                tu.get_non_tensor_data(data=micro_batch, key="calculate_sum_pi_squared", default=False)
+            )
+            if (
+                pad_mode == DatasetPadMode.NO_PADDING
+                and not distillation_use_topk
+                and not calculate_sum_pi_squared
+                and "prompts" in micro_batch
+                and "responses" in micro_batch
+            ):
+                packed_resp_mask = build_packed_response_mask(
+                    prompts=micro_batch["prompts"],
+                    responses=micro_batch["responses"],
+                    total_nnz=int(input_ids.values().shape[0]),
+                ).unsqueeze(0)
+                if static_pad_size:
+                    packed_resp_mask = F.pad(packed_resp_mask, (0, static_pad_size), value=False)
+                if self.use_ulysses_sp:
+                    if sp_pad_size:
+                        packed_resp_mask = F.pad(packed_resp_mask, (0, sp_pad_size), value=False)
+                    sp_rank = get_ulysses_sequence_parallel_rank()
+                    packed_resp_mask = packed_resp_mask.chunk(self.ulysses_sequence_parallel_size, dim=1)[
+                        sp_rank
+                    ].contiguous()
+                output_args["response_only_lm_head_mask"] = packed_resp_mask
+
             # only pass input_ids and position_ids to enable flash_attn_varlen
 
             model_inputs = {
@@ -1661,7 +1692,13 @@ class FSDPEngineWithLMHead(FSDPEngine):
         if forward_only:
             output_args.pop("score_centering_topk_ids", None)
         sc_topk_ids = output_args.get("score_centering_topk_ids")
-        with autocast_ctx, score_centering_fused_context(sc_topk_ids) as sc_ctx:
+        resp_active_mask = output_args.get("response_only_lm_head_mask")
+        calculate_entropy = bool(tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False))
+        with autocast_ctx, score_centering_fused_context(
+            sc_topk_ids,
+            active_mask=resp_active_mask,
+            compute_entropy=calculate_entropy,
+        ) as sc_ctx:
             raw_output = self.module(
                 **model_inputs,
                 use_cache=False,

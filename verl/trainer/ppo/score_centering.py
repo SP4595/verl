@@ -30,18 +30,27 @@ from verl.utils.torch_functional import masked_mean
 
 @dataclass
 class ScoreCenteringFusedContext:
-    """Thread/task-local carrier passing top-K token IDs into fused ``lm_head`` kernels.
+    """Thread/task-local carrier passing top-K token IDs and response-only masks into fused ``lm_head`` kernels.
 
     Attributes:
-        topk_ids (torch.Tensor): Packed top-K token IDs aligned with ``shift_labels``
+        topk_ids (Optional[torch.Tensor]): Packed top-K token IDs aligned with ``shift_labels``
             (shape ``(1, total_nnz, K)`` or ``(total_nnz, K)``), using ``-1`` for prompt/pad
-            positions that do not participate in Score Centering.
+            positions that do not participate in Score Centering. ``None`` when only response-only
+            ``lm_head`` skipping is active (e.g. ``compute_old_log_prob``). Defaults to ``None``.
+        active_mask (Optional[torch.Tensor]): Optional boolean mask aligned with packed tokens
+            (shape ``(1, total_nnz)`` or ``(total_nnz,)``). When set, fused ``lm_head`` kernels
+            compute matmul/logsumexp/backward exclusively on ``True`` (response) positions and leave
+            ``False`` (prompt/padding) positions as zeros. Defaults to ``None`` (compute all tokens).
+        compute_entropy (bool): Whether to compute token entropy inside fused ``lm_head`` forward.
+            When ``False``, skips ``probs`` and ``probs * logits`` materialization. Defaults to ``True``.
         head_log_probs (Optional[torch.Tensor]): Populated by ``FusedLinearForPPO`` during
             forward with float32 trainer log-probabilities at ``topk_ids`` (same shape as
             ``topk_ids``). Defaults to ``None``.
     """
 
-    topk_ids: torch.Tensor
+    topk_ids: Optional[torch.Tensor] = None
+    active_mask: Optional[torch.Tensor] = None
+    compute_entropy: bool = True
     head_log_probs: Optional[torch.Tensor] = None
 
 
@@ -56,7 +65,7 @@ def get_active_score_centering_context() -> Optional[ScoreCenteringFusedContext]
 
     Returns:
         Optional[ScoreCenteringFusedContext]: Active context inside ``score_centering_fused_context``,
-            or ``None`` when Score Centering is disabled for the current forward pass.
+            or ``None`` when neither Score Centering nor response-only ``lm_head`` masking is active.
     """
     return _ACTIVE_SC_CONTEXT.get()
 
@@ -64,22 +73,35 @@ def get_active_score_centering_context() -> Optional[ScoreCenteringFusedContext]
 @contextmanager
 def score_centering_fused_context(
     topk_ids: Optional[torch.Tensor],
+    *,
+    active_mask: Optional[torch.Tensor] = None,
+    compute_entropy: bool = True,
 ) -> Iterator[Optional[ScoreCenteringFusedContext]]:
-    """Activate Score Centering top-K gathering inside ``FusedLinearForPPO``.
+    """Activate Score Centering top-K gathering and/or response-only masking inside ``FusedLinearForPPO``.
 
     Args:
         topk_ids (Optional[torch.Tensor]): Packed top-K token IDs aligned with ``shift_labels``,
-            with ``-1`` on prompt/padding tokens. When ``None``, yields ``None`` without altering
-            the active context.
+            with ``-1`` on prompt/padding tokens. When ``None`` and ``active_mask`` is also ``None``,
+            yields ``None`` without altering the active context.
+        active_mask (Optional[torch.Tensor]): Optional boolean mask of response positions aligned
+            with ``shift_labels``; when set, fused ``lm_head`` skips prompt/padding positions.
+            Defaults to ``None``.
+        compute_entropy (bool): Whether fused ``lm_head`` forward needs token entropy.
+            Defaults to ``True``.
 
     Yields:
         Optional[ScoreCenteringFusedContext]: Active context whose ``head_log_probs`` attribute
-            is populated during the model forward pass, or ``None`` when ``topk_ids`` is ``None``.
+            is populated during the model forward pass when ``topk_ids`` is provided, or ``None``
+            when both ``topk_ids`` and ``active_mask`` are ``None``.
     """
-    if topk_ids is None:
+    if topk_ids is None and active_mask is None:
         yield None
         return
-    ctx = ScoreCenteringFusedContext(topk_ids=topk_ids)
+    ctx = ScoreCenteringFusedContext(
+        topk_ids=topk_ids,
+        active_mask=active_mask,
+        compute_entropy=bool(compute_entropy),
+    )
     token = _ACTIVE_SC_CONTEXT.set(ctx)
     try:
         yield ctx
@@ -117,6 +139,52 @@ def parse_sc_is_bounds(
     if rollout_is_threshold is None:
         raise ValueError("rollout_is_threshold must be set when composing Score Centering with rollout_is='token'.")
     return _parse_rollout_is_threshold(rollout_is_threshold)
+
+
+def build_packed_response_mask(
+    prompts: torch.Tensor,
+    responses: torch.Tensor,
+    total_nnz: int,
+) -> torch.Tensor:
+    """Build a 1D boolean mask marking response-predicting positions in a packed full sequence.
+
+    Marks ``seq_offset - resp_len - 1 .. seq_offset - 2`` as ``True`` (exact positions extracted by
+    ``no_padding_2_padding`` / ``build_packed_topk_ids``) and prompt/boundary positions as ``False``.
+
+    Args:
+        prompts (torch.Tensor): Nested jagged or padded prompt token IDs.
+        responses (torch.Tensor): Nested jagged or padded response token IDs.
+        total_nnz (int): Total packed token count across ``prompts + responses`` in this micro-batch.
+
+    Returns:
+        torch.Tensor: Boolean tensor of shape ``(total_nnz,)`` on ``responses``'s device.
+
+    Raises:
+        ValueError: If any prompt length is zero or cumulative offsets do not match ``total_nnz``.
+    """
+    prompt_lens = prompts.offsets().diff() if prompts.is_nested else torch.full(
+        (prompts.shape[0],), prompts.shape[1], dtype=torch.int64, device=prompts.device
+    )
+    response_lens = responses.offsets().diff() if responses.is_nested else torch.full(
+        (responses.shape[0],), responses.shape[1], dtype=torch.int64, device=responses.device
+    )
+    if prompt_lens.eq(0).any():
+        raise ValueError(f"build_packed_response_mask requires prompt_len > 0, got {prompt_lens.tolist()}")
+
+    seq_lens = prompt_lens + response_lens
+    seq_offsets = seq_lens.cumsum(dim=0)
+    if int(seq_offsets[-1].item()) != int(total_nnz):
+        raise ValueError(f"Packed token count mismatch: offsets end at {seq_offsets[-1].item()}, total_nnz={total_nnz}")
+
+    mask = torch.zeros((total_nnz,), dtype=torch.bool, device=responses.device)
+    for idx in range(len(response_lens)):
+        rlen = int(response_lens[idx].item())
+        if rlen == 0:
+            continue
+        dst_end = int(seq_offsets[idx].item()) - 1
+        dst_start = dst_end - rlen
+        mask[dst_start:dst_end] = True
+    return mask
 
 
 def build_packed_topk_ids(
