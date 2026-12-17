@@ -1772,6 +1772,7 @@ class PPOTrainer(ABC):
             "ref_log_prob",
             "values",
             "turn_reward_override",
+            "turn_adv_delta",
             "chunk_id",
             "chunk_reward",
         ]

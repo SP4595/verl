@@ -96,27 +96,34 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 device_name = get_device_name()
 
 _DEFAULT_ALLOCATOR_FRAGMENTATION_GAP_BYTES: int = 12 * 1024**3
+_DEFAULT_ALLOCATOR_MIN_RESERVED_FRACTION: float = 0.80
 
 
 def _maybe_release_fragmented_cuda_cache(
     gap_threshold_bytes: int = _DEFAULT_ALLOCATOR_FRAGMENTATION_GAP_BYTES,
+    min_reserved_fraction: float = _DEFAULT_ALLOCATOR_MIN_RESERVED_FRACTION,
 ) -> bool:
-    """Release cached allocator blocks when reserved-minus-allocated gap exceeds a threshold.
+    """Release cached allocator blocks when both VRAM pressure and fragmentation gap are high.
 
     Prevents ``PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:512`` (required by IB GPUDirect RDMA)
     from accumulating unsplit ``>512 MiB`` cached segments across hundreds of micro-batches until
-    ``memory_reserved`` hits the physical VRAM wall and causes per-kernel allocator stalls.
+    ``memory_reserved`` hits the physical VRAM wall and causes per-kernel allocator stalls, while
+    avoiding unnecessary ``empty_cache()`` + re-allocation pauses when ample free VRAM remains.
 
     Args:
         gap_threshold_bytes (int): Minimum ``memory_reserved - memory_allocated`` byte gap required
             to invoke ``empty_cache()``. Must be a positive integer. Defaults to ``12 * 1024**3``
             (12 GiB).
+        min_reserved_fraction (float): Minimum ``memory_reserved / total_device_memory`` ratio
+            required before releasing cached blocks (when ``mem_get_info`` is supported). Must lie
+            in ``[0.0, 1.0)``. Defaults to ``0.80`` (e.g. ~76.5 GiB on a 95.6 GiB GH200).
 
     Returns:
         bool: ``True`` if ``empty_cache()`` was called, ``False`` otherwise.
 
     Raises:
-        ValueError: If ``gap_threshold_bytes`` is not a positive integer.
+        ValueError: If ``gap_threshold_bytes`` is not a positive integer or
+            ``min_reserved_fraction`` is outside ``[0.0, 1.0)``.
 
     Notes:
         Safe no-op on devices without ``memory_reserved``/``memory_allocated`` (e.g. CPU tests).
@@ -124,6 +131,8 @@ def _maybe_release_fragmented_cuda_cache(
     """
     if isinstance(gap_threshold_bytes, bool) or not isinstance(gap_threshold_bytes, int) or gap_threshold_bytes <= 0:
         raise ValueError(f"gap_threshold_bytes must be a positive int, got {gap_threshold_bytes!r}")
+    if isinstance(min_reserved_fraction, bool) or not (0.0 <= float(min_reserved_fraction) < 1.0):
+        raise ValueError(f"min_reserved_fraction must be in [0.0, 1.0), got {min_reserved_fraction!r}")
     dev = get_torch_device()
     if not (hasattr(dev, "memory_reserved") and hasattr(dev, "memory_allocated")):
         return False
@@ -131,10 +140,14 @@ def _maybe_release_fragmented_cuda_cache(
         return False
     reserved: int = int(dev.memory_reserved())
     allocated: int = int(dev.memory_allocated())
-    if reserved - allocated >= gap_threshold_bytes:
-        dev.empty_cache()
-        return True
-    return False
+    if reserved - allocated < gap_threshold_bytes:
+        return False
+    if float(min_reserved_fraction) > 0.0 and hasattr(dev, "mem_get_info"):
+        _, total_bytes = dev.mem_get_info()
+        if int(total_bytes) > 0 and reserved < int(float(min_reserved_fraction) * float(total_bytes)):
+            return False
+    dev.empty_cache()
+    return True
 
 
 def _is_scalar_unit_temperature(temperature) -> bool:

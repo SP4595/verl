@@ -408,6 +408,65 @@ def _compute_chunk_grpo_advantages(
     return row_scores, group_tensors, row_group_keys
 
 
+def _apply_chunk_turn_adv_deltas(
+    scores: torch.Tensor,
+    *,
+    row_group_keys: list[tuple[str, int] | None],
+    turn_adv_delta: torch.Tensor,
+    metrics: dict[str, Any] | None = None,
+) -> torch.Tensor:
+    """Add decoupled per-turn advantage deltas after chunk-level GRPO normalization.
+
+    Deltas are applied strictly to non-padding rows (``row_group_keys[i] is not None``) without
+    re-normalizing by within-group reward std, so auxiliary step-level penalties cannot be blown up
+    when sibling QA returns tie and cannot leak to innocent sibling turns.
+
+    Args:
+        scores (torch.Tensor): Per-row scalar chunk advantages, shape ``(num_rows,)``.
+        row_group_keys (list[tuple[str, int] | None]): Mapping from row index to ``(uid, chunk_id)`` or
+            ``None`` for synthetic padding rows.
+        turn_adv_delta (torch.Tensor): Per-row additive advantage delta tensor (``0.0`` = no adjustment),
+            shape ``(num_rows,)``; must be numeric (not ``bool``) and finite on all non-padding rows.
+        metrics (dict[str, Any] | None): Optional metrics dictionary updated with
+            ``adv/turn_adv_delta_{count,frac,mean_nonzero,mean_abs}``. Defaults to ``None``.
+
+    Returns:
+        torch.Tensor: Updated per-row scalar advantages of shape ``(num_rows,)`` (``scores`` is not mutated).
+
+    Raises:
+        ValueError: If ``turn_adv_delta`` is ``bool``, has mismatched length, or contains ``NaN``/``±inf``
+            on any non-padding row.
+    """
+    if turn_adv_delta.dtype == torch.bool:
+        raise ValueError(f"turn_adv_delta must be numeric (not bool), got {turn_adv_delta.dtype}")
+    deltas = turn_adv_delta.to(device=scores.device, dtype=scores.dtype).reshape(-1)
+    if int(deltas.numel()) != int(scores.numel()):
+        raise ValueError(
+            f"turn_adv_delta length ({int(deltas.numel())}) does not match scores ({int(scores.numel())})"
+        )
+    valid_mask = torch.tensor([key is not None for key in row_group_keys], device=scores.device, dtype=torch.bool)
+    if bool((valid_mask & ~torch.isfinite(deltas)).any().item()):
+        raise ValueError(
+            "turn_adv_delta contains NaN or +/-inf on a non-padding row; refusing to silently drop or zero it"
+        )
+    updated = scores.clone()
+    updated[valid_mask] = updated[valid_mask] + deltas[valid_mask]
+    if metrics is not None:
+        valid_deltas = deltas[valid_mask]
+        valid_count = int(valid_deltas.numel())
+        nonzero = valid_deltas[valid_deltas != 0.0]
+        nonzero_count = int(nonzero.numel())
+        metrics["adv/turn_adv_delta_count"] = float(nonzero_count)
+        metrics["adv/turn_adv_delta_frac"] = float(nonzero_count) / float(valid_count) if valid_count > 0 else 0.0
+        metrics["adv/turn_adv_delta_mean_nonzero"] = (
+            float(nonzero.mean().item()) if nonzero_count > 0 else 0.0
+        )
+        metrics["adv/turn_adv_delta_mean_abs"] = (
+            float(valid_deltas.abs().mean().item()) if valid_count > 0 else 0.0
+        )
+    return updated
+
+
 def _apply_chunk_turn_reward_overrides(
     scores: torch.Tensor,
     *,
@@ -584,6 +643,13 @@ def compute_advantage_for_multi_trajectories(
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
             metrics=metrics,
         )
+        if "turn_adv_delta" in batch_tensor_keys:
+            scores = _apply_chunk_turn_adv_deltas(
+                scores,
+                row_group_keys=row_group_keys,
+                turn_adv_delta=data.batch["turn_adv_delta"],
+                metrics=metrics,
+            )
         if "turn_reward_override" in batch_tensor_keys:
             scores = _apply_chunk_turn_reward_overrides(
                 scores,
@@ -633,6 +699,8 @@ def compute_advantage_for_multi_trajectories(
 
     # scatter final scores to all rows in batch data
     scores = final_scores[row_to_local_index]
+    if "turn_adv_delta" in data.batch.keys():
+        raise NotImplementedError("turn_adv_delta is only supported in chunk-level GRPO mode")
     if "turn_reward_override" in data.batch.keys():
         scores = _apply_turn_reward_overrides(
             scores,

@@ -168,6 +168,23 @@ class AgentLoopOutput(BaseModel):
         turn_reward_override = extra_fields.pop("turn_reward_override", None)
         if turn_reward_override is not None:
             output["turn_reward_override"] = torch.tensor(float(turn_reward_override), dtype=torch.float32)
+        turn_adv_delta = extra_fields.pop("turn_adv_delta", None)
+        if turn_adv_delta is not None:
+            if isinstance(turn_adv_delta, bool):
+                raise ValueError(
+                    f"AgentLoopOutput.extra_fields['turn_adv_delta'] must be a number, got bool ({turn_adv_delta!r})"
+                )
+            try:
+                delta_float = float(turn_adv_delta)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"AgentLoopOutput.extra_fields['turn_adv_delta'] must be a number, got {turn_adv_delta!r}"
+                ) from exc
+            if not math.isfinite(delta_float):
+                raise ValueError(
+                    f"AgentLoopOutput.extra_fields['turn_adv_delta'] must be finite, got {turn_adv_delta!r}"
+                )
+            output["turn_adv_delta"] = torch.tensor(delta_float, dtype=torch.float32)
         chunk_id = extra_fields.pop("chunk_id", None)
         chunk_reward = extra_fields.pop("chunk_reward", None)
         if (chunk_id is None) != (chunk_reward is None):
