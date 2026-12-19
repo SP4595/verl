@@ -1310,14 +1310,31 @@ class PPOTrainer(ABC):
         self._dump_executor.shutdown(wait=True)
 
     def _log_rollout_data(self, batch: KVBatchMeta, timing_raw: dict, rollout_data_dir: str):
-        """Fetch rollout data from TransferQueue and dump sorted by uid."""
+        """Fetch rollout data, per-turn advantages, and entropy stats from TransferQueue and dump sorted by uid."""
         with marked_timer("dump_rollout_generations", timing_raw, color="green"):
-            fields = ["uid", "prompts", "responses", "rm_scores", "reward_model"]
+            fields = [
+                "uid",
+                "prompts",
+                "responses",
+                "response_mask",
+                "rm_scores",
+                "reward_model",
+                "entropy",
+                "advantages",
+                "old_log_probs",
+                "rollout_log_probs",
+                "chunk_id",
+                "chunk_reward",
+                "turn_adv_delta",
+                "turn_reward_override",
+            ]
             data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
             data["prompts"] = data["prompts"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
             data["responses"] = data["responses"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
+            present_keys = set(data.keys())
 
             uids = data.pop("uid").tolist()
+            num_rows = len(uids)
             inputs = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in data["prompts"]]
             outputs = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in data["responses"]]
             scores = data["rm_scores"].sum(dim=1).tolist()
@@ -1326,7 +1343,22 @@ class PPOTrainer(ABC):
             if reward_model is not None:
                 gts = [item.get("ground_truth", None) for item in reward_model.tolist()]
             else:
-                gts = [None] * len(uids)
+                gts = [None] * num_rows
+
+            include_token_entropy = bool(self.config.trainer.get("log_token_entropy", False))
+            diag_cols = summarize_masked_turn_diagnostics(
+                num_rows=num_rows,
+                response_mask=data["response_mask"] if "response_mask" in present_keys else None,
+                entropy=data["entropy"] if "entropy" in present_keys else None,
+                advantages=data["advantages"] if "advantages" in present_keys else None,
+                old_log_probs=data["old_log_probs"] if "old_log_probs" in present_keys else None,
+                rollout_log_probs=data["rollout_log_probs"] if "rollout_log_probs" in present_keys else None,
+                chunk_id=data["chunk_id"] if "chunk_id" in present_keys else None,
+                chunk_reward=data["chunk_reward"] if "chunk_reward" in present_keys else None,
+                turn_adv_delta=data["turn_adv_delta"] if "turn_adv_delta" in present_keys else None,
+                turn_reward_override=data["turn_reward_override"] if "turn_reward_override" in present_keys else None,
+                include_token_entropy=include_token_entropy,
+            )
 
             # Sort by uid key ({sample}_{rollout}_{output})
             sort_keys = []
@@ -1343,7 +1375,9 @@ class PPOTrainer(ABC):
             gts = [gts[i] for i in sorted_indices]
             scores = [scores[i] for i in sorted_indices]
 
-            reward_extra_infos_dict = {"uid": [batch.keys[i] for i in sorted_indices]}
+            reward_extra_infos_dict: dict[str, list[Any]] = {"uid": [batch.keys[i] for i in sorted_indices]}
+            for col_name, col_vals in diag_cols.items():
+                reward_extra_infos_dict[col_name] = [col_vals[i] for i in sorted_indices]
 
             self._dump_generations(
                 inputs=inputs,
@@ -1933,6 +1967,7 @@ class PPOTrainer(ABC):
             "rm_scores",
             "token_level_rewards",
             "num_turns",
+            "entropy",
         ]
         moe_lb_metrics_interval = self.config.actor_rollout_ref.rollout.get("moe_load_balance_metrics_interval", 0)
         data = get_metric_data_with_optional_routed_experts(
@@ -2017,6 +2052,14 @@ class PPOTrainer(ABC):
         # 4. per-request speculative-decoding aggregation (same metrics async PPO logs;
         # see compute_spec_decode_metrics in verl/trainer/ppo/ray_trainer.py).
         metrics.update(compute_spec_decode_metrics(spec_drafts, spec_accepts, spec_verifies, non_padding_mask))
+        if "entropy" in batch.batch.keys() and "response_mask" in batch.batch.keys():
+            metrics.update(
+                summarize_batch_entropy_quantiles(
+                    batch.batch["entropy"],
+                    batch.batch["response_mask"],
+                    non_padding_mask=non_padding_mask,
+                )
+            )
 
         # 5. off-policy staleness metrics
         #   global_steps is the model weight version (one update_weights per global_step), and
@@ -2046,6 +2089,217 @@ class PPOTrainer(ABC):
                 "training/off_policy/trajectory_staleness_worst/min": trajectory_staleness_worst.min(),
             }
         )
+
+
+def _to_padded_cpu_tensor(value: Any, *, pad_value: float = 0.0) -> torch.Tensor:
+    """Convert a nested or dense tensor to a contiguous CPU float32 tensor.
+
+    Args:
+        value (Any): Dense ``torch.Tensor`` or nested tensor supporting ``to_padded_tensor``.
+        pad_value (float): Padding fill value for nested tensors. Defaults to ``0.0``.
+
+    Returns:
+        torch.Tensor: Detached CPU ``float32`` tensor.
+    """
+    tensor = value.to_padded_tensor(padding=pad_value) if getattr(value, "is_nested", False) else value
+    return tensor.detach().to(device="cpu", dtype=torch.float32)
+
+
+def _finite_or_none(value: float, *, ndigits: int = 6) -> Optional[float]:
+    """Return rounded finite float or ``None`` for ``NaN``/``±inf``.
+
+    Args:
+        value (float): Input scalar value.
+        ndigits (int): Decimal precision for rounding. Defaults to ``6``.
+
+    Returns:
+        Optional[float]: Rounded float when finite, else ``None``.
+    """
+    return round(float(value), ndigits) if math.isfinite(float(value)) else None
+
+
+def summarize_masked_turn_diagnostics(
+    *,
+    num_rows: int,
+    response_mask: Optional[torch.Tensor] = None,
+    entropy: Optional[torch.Tensor] = None,
+    advantages: Optional[torch.Tensor] = None,
+    old_log_probs: Optional[torch.Tensor] = None,
+    rollout_log_probs: Optional[torch.Tensor] = None,
+    chunk_id: Optional[torch.Tensor] = None,
+    chunk_reward: Optional[torch.Tensor] = None,
+    turn_adv_delta: Optional[torch.Tensor] = None,
+    turn_reward_override: Optional[torch.Tensor] = None,
+    include_token_entropy: bool = False,
+    first_k_tokens: int = 16,
+) -> dict[str, list[Any]]:
+    """Compute per-turn trajectory and entropy diagnostics for JSONL rollout dumping.
+
+    Args:
+        num_rows (int): Number of turn rows in the batch.
+        response_mask (Optional[torch.Tensor]): Valid response mask of shape ``(num_rows, seq_len)``.
+            Defaults to ``None``.
+        entropy (Optional[torch.Tensor]): Per-token entropy of shape ``(num_rows, seq_len)``. Defaults to ``None``.
+        advantages (Optional[torch.Tensor]): Token-level or scalar advantages. Defaults to ``None``.
+        old_log_probs (Optional[torch.Tensor]): Recomputed actor log-probs of shape ``(num_rows, seq_len)``.
+            Defaults to ``None``.
+        rollout_log_probs (Optional[torch.Tensor]): Rollout engine log-probs of shape ``(num_rows, seq_len)``.
+            Defaults to ``None``.
+        chunk_id (Optional[torch.Tensor]): Per-row 1-based chunk IDs (``<0`` for padding). Defaults to ``None``.
+        chunk_reward (Optional[torch.Tensor]): Per-row discounted chunk return. Defaults to ``None``.
+        turn_adv_delta (Optional[torch.Tensor]): Per-row additive advantage delta. Defaults to ``None``.
+        turn_reward_override (Optional[torch.Tensor]): Per-row override reward (``NaN`` if unused). Defaults to ``None``.
+        include_token_entropy (bool): Whether to include full rounded per-token entropy lists. Defaults to ``False``.
+        first_k_tokens (int): Number of leading valid response tokens whose entropies are always logged
+            (captures action/op selection uncertainty). Defaults to ``16``.
+
+    Returns:
+        dict[str, list[Any]]: Column-oriented dict where each list has length ``num_rows``.
+    """
+    cols: dict[str, list[Any]] = {}
+    if num_rows <= 0:
+        return cols
+
+    mask_bool = _to_padded_cpu_tensor(response_mask, pad_value=0.0).bool() if response_mask is not None else None
+    if mask_bool is not None:
+        cols["response_tokens"] = [int(mask_bool[i].sum().item()) for i in range(num_rows)]
+
+    if entropy is not None and mask_bool is not None and entropy.ndim == 2:
+        ent_cpu = _to_padded_cpu_tensor(entropy)
+        ent_mean: list[Optional[float]] = []
+        ent_std: list[Optional[float]] = []
+        ent_p50: list[Optional[float]] = []
+        ent_p90: list[Optional[float]] = []
+        ent_max: list[Optional[float]] = []
+        ent_first_k: list[list[float]] = []
+        ent_all: list[list[float]] = []
+        k_lead = max(0, int(first_k_tokens))
+        for i in range(num_rows):
+            vals = ent_cpu[i][mask_bool[i]]
+            finite = vals[torch.isfinite(vals)]
+            if finite.numel() == 0:
+                ent_mean.append(None)
+                ent_std.append(None)
+                ent_p50.append(None)
+                ent_p90.append(None)
+                ent_max.append(None)
+                ent_first_k.append([])
+                if include_token_entropy:
+                    ent_all.append([])
+                continue
+            ent_mean.append(_finite_or_none(float(finite.mean().item())))
+            ent_std.append(_finite_or_none(float(finite.std(unbiased=False).item())))
+            ent_p50.append(_finite_or_none(float(torch.quantile(finite, 0.50).item())))
+            ent_p90.append(_finite_or_none(float(torch.quantile(finite, 0.90).item())))
+            ent_max.append(_finite_or_none(float(finite.max().item())))
+            lead_vals = finite[:k_lead].tolist() if k_lead > 0 else []
+            ent_first_k.append([round(float(v), 4) for v in lead_vals])
+            if include_token_entropy:
+                ent_all.append([round(float(v), 4) for v in finite.tolist()])
+        cols["entropy_mean"] = ent_mean
+        cols["entropy_std"] = ent_std
+        cols["entropy_p50"] = ent_p50
+        cols["entropy_p90"] = ent_p90
+        cols["entropy_max"] = ent_max
+        cols["entropy_first_k"] = ent_first_k
+        if include_token_entropy:
+            cols["token_entropies"] = ent_all
+
+    if advantages is not None:
+        adv_cpu = _to_padded_cpu_tensor(advantages)
+        adv_vals: list[Optional[float]] = []
+        for i in range(num_rows):
+            if adv_cpu.ndim == 2 and mask_bool is not None:
+                valid = adv_cpu[i][mask_bool[i]]
+                adv_vals.append(_finite_or_none(float(valid.mean().item())) if valid.numel() > 0 else None)
+            else:
+                adv_vals.append(_finite_or_none(float(adv_cpu.reshape(-1)[i].item())))
+        cols["advantage"] = adv_vals
+
+    old_cpu = _to_padded_cpu_tensor(old_log_probs) if (old_log_probs is not None and mask_bool is not None) else None
+    rol_cpu = (
+        _to_padded_cpu_tensor(rollout_log_probs) if (rollout_log_probs is not None and mask_bool is not None) else None
+    )
+    if old_cpu is not None and old_cpu.ndim == 2 and mask_bool is not None:
+        cols["old_log_prob_mean"] = [
+            _finite_or_none(float(old_cpu[i][mask_bool[i]].mean().item())) if mask_bool[i].any() else None
+            for i in range(num_rows)
+        ]
+    if rol_cpu is not None and rol_cpu.ndim == 2 and mask_bool is not None:
+        cols["rollout_log_prob_mean"] = [
+            _finite_or_none(float(rol_cpu[i][mask_bool[i]].mean().item())) if mask_bool[i].any() else None
+            for i in range(num_rows)
+        ]
+    if (
+        old_cpu is not None
+        and rol_cpu is not None
+        and old_cpu.ndim == 2
+        and rol_cpu.ndim == 2
+        and mask_bool is not None
+    ):
+        cols["log_prob_diff_mean"] = [
+            _finite_or_none(float((old_cpu[i][mask_bool[i]] - rol_cpu[i][mask_bool[i]]).mean().item()))
+            if mask_bool[i].any()
+            else None
+            for i in range(num_rows)
+        ]
+
+    if chunk_id is not None:
+        cid_flat = _to_padded_cpu_tensor(chunk_id, pad_value=-1.0).reshape(-1)
+        cols["chunk_id"] = [int(round(float(cid_flat[i].item()))) for i in range(num_rows)]
+    for name, tensor in (
+        ("chunk_reward", chunk_reward),
+        ("turn_adv_delta", turn_adv_delta),
+        ("turn_reward_override", turn_reward_override),
+    ):
+        if tensor is not None:
+            flat = _to_padded_cpu_tensor(tensor, pad_value=float("nan")).reshape(-1)
+            cols[name] = [_finite_or_none(float(flat[i].item())) for i in range(num_rows)]
+    return cols
+
+
+def summarize_batch_entropy_quantiles(
+    entropy: torch.Tensor,
+    response_mask: torch.Tensor,
+    non_padding_mask: Optional[np.ndarray] = None,
+) -> dict[str, float]:
+    """Compute scalar per-turn entropy distribution metrics for trainer logging.
+
+    Args:
+        entropy (torch.Tensor): Per-token entropy tensor of shape ``(batch_size, seq_len)``.
+        response_mask (torch.Tensor): Valid response token mask of shape ``(batch_size, seq_len)``.
+        non_padding_mask (Optional[np.ndarray]): Boolean mask selecting non-padding rows. Defaults to ``None``.
+
+    Returns:
+        dict[str, float]: Mapping with ``actor/entropy_turn_{mean,p50,p90,max}`` and ``actor/entropy_first8_mean``
+            (empty when no valid tokens exist).
+    """
+    ent_cpu = _to_padded_cpu_tensor(entropy)
+    mask_bool = _to_padded_cpu_tensor(response_mask, pad_value=0.0).bool()
+    if ent_cpu.ndim != 2 or mask_bool.shape != ent_cpu.shape:
+        return {}
+    turn_means: list[float] = []
+    first8_means: list[float] = []
+    num_rows = int(ent_cpu.shape[0])
+    for i in range(num_rows):
+        if non_padding_mask is not None and not bool(non_padding_mask[i]):
+            continue
+        vals = ent_cpu[i][mask_bool[i]]
+        finite = vals[torch.isfinite(vals)]
+        if finite.numel() == 0:
+            continue
+        turn_means.append(float(finite.mean().item()))
+        first8_means.append(float(finite[:8].mean().item()))
+    if not turn_means:
+        return {}
+    arr = torch.tensor(turn_means, dtype=torch.float32)
+    return {
+        "actor/entropy_turn_mean": float(arr.mean().item()),
+        "actor/entropy_turn_p50": float(torch.quantile(arr, 0.50).item()),
+        "actor/entropy_turn_p90": float(torch.quantile(arr, 0.90).item()),
+        "actor/entropy_turn_max": float(arr.max().item()),
+        "actor/entropy_first8_mean": float(sum(first8_means) / len(first8_means)),
+    }
 
 
 TRAINER_REGISTRY: dict[str, type[PPOTrainer]] = {}
