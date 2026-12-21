@@ -271,6 +271,7 @@ def compute_grpo_outcome_advantage(
     index: np.ndarray,
     epsilon: float = 1e-6,
     norm_adv_by_std_in_grpo: bool = True,
+    norm_adv_by_global_std_in_grpo: bool = False,
     config: Optional[AlgoConfig] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
@@ -287,13 +288,18 @@ def compute_grpo_outcome_advantage(
         epsilon: `(float)`
             small value to avoid division by zero
         norm_adv_by_std_in_grpo: `(bool)`
-            whether to scale the GRPO advantage
+            whether to scale each group's GRPO advantage by its own std. Defaults to ``True``.
+        norm_adv_by_global_std_in_grpo: `(bool)`
+            whether to scale centered GRPO advantages across all multi-sample groups by a single
+            batch-global RMS std (Dr.GRPO relative weighting with unit RMS scale). Mutually exclusive
+            with ``norm_adv_by_std_in_grpo``. Defaults to ``False``.
         config: `(Optional[AlgoConfig])`
             algorithm configuration object
 
     Note:
-        If norm_adv_by_std_in_grpo is True, the advantage is scaled by the std, as in the original GRPO.
-        If False, the advantage is not scaled, as in Dr.GRPO (https://arxiv.org/abs/2503.20783).
+        If norm_adv_by_std_in_grpo is True, the advantage is scaled by each group's std (original GRPO).
+        If norm_adv_by_global_std_in_grpo is True, centered advantages are scaled by one batch-global std.
+        If both are False, the advantage is unscaled (Dr.GRPO, https://arxiv.org/abs/2503.20783).
 
     Returns:
         advantages: `(torch.Tensor)`
@@ -301,6 +307,8 @@ def compute_grpo_outcome_advantage(
         Returns: `(torch.Tensor)`
             shape is (bs, response_length)
     """
+    if norm_adv_by_std_in_grpo and norm_adv_by_global_std_in_grpo:
+        raise ValueError("norm_adv_by_std_in_grpo and norm_adv_by_global_std_in_grpo cannot both be True")
     scores = token_level_rewards.sum(dim=-1)
 
     id2score = defaultdict(list)
@@ -313,19 +321,36 @@ def compute_grpo_outcome_advantage(
             id2score[index[i]].append(scores[i])
         for idx in id2score:
             if len(id2score[idx]) == 1:
-                id2mean[idx] = torch.tensor(0.0)
-                id2std[idx] = torch.tensor(1.0)
+                id2mean[idx] = torch.tensor(0.0, device=scores.device, dtype=scores.dtype)
+                id2std[idx] = torch.tensor(1.0, device=scores.device, dtype=scores.dtype)
             elif len(id2score[idx]) > 1:
                 scores_tensor = torch.stack(id2score[idx])
                 id2mean[idx] = torch.mean(scores_tensor)
                 id2std[idx] = torch.std(scores_tensor)
             else:
                 raise ValueError(f"no score in prompt index: {idx}")
-        for i in range(bsz):
-            if norm_adv_by_std_in_grpo:
-                scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
+        if norm_adv_by_global_std_in_grpo:
+            centered = torch.zeros_like(scores)
+            sq_terms: list[torch.Tensor] = []
+            for i in range(bsz):
+                if len(id2score[index[i]]) > 1:
+                    c_val = scores[i] - id2mean[index[i]]
+                    centered[i] = c_val
+                    sq_terms.append(c_val * c_val)
+            if sq_terms:
+                global_std = torch.sqrt(torch.stack(sq_terms).mean())
+                if float(global_std.item()) > 1e-8:
+                    scores = centered / (global_std + epsilon)
+                else:
+                    scores = torch.zeros_like(centered)
             else:
-                scores[i] = scores[i] - id2mean[index[i]]
+                scores = torch.zeros_like(centered)
+        else:
+            for i in range(bsz):
+                if norm_adv_by_std_in_grpo:
+                    scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
+                else:
+                    scores[i] = scores[i] - id2mean[index[i]]
         scores = scores.unsqueeze(-1) * response_mask
 
     return scores, scores

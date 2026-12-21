@@ -262,9 +262,10 @@ def _compute_chunk_grpo_advantages(
     chunk_ids: torch.Tensor,
     chunk_rewards: torch.Tensor,
     norm_adv_by_std_in_grpo: bool,
+    norm_adv_by_global_std_in_grpo: bool = False,
     epsilon: float = 1e-6,
     metrics: dict[str, Any] | None = None,
-) -> tuple[torch.Tensor, dict[tuple[str, int], torch.Tensor], list[tuple[str, int] | None]]:
+) -> tuple[torch.Tensor, dict[tuple[str, int], torch.Tensor], list[tuple[str, int] | None], float | None]:
     """Compute Chunk-Level GRPO advantages grouped by ``(uid, chunk_id)`` and broadcast within each chunk.
 
     Each unique ``(uid, session_id, chunk_id)`` unit contributes exactly one scalar reward to its
@@ -276,21 +277,30 @@ def _compute_chunk_grpo_advantages(
         batch_keys (list[str]): TransferQueue keys formatted as ``"{uid}_{session_id}_{turn_idx}"``.
         chunk_ids (torch.Tensor): Per-row integer chunk IDs, shape ``(num_rows,)``.
         chunk_rewards (torch.Tensor): Per-row discounted chunk target returns $G_t$, shape ``(num_rows,)``.
-        norm_adv_by_std_in_grpo (bool): Whether to divide centered chunk rewards by unbiased group std.
+        norm_adv_by_std_in_grpo (bool): Whether to divide centered chunk rewards by each group's own
+            unbiased std. Mutually exclusive with ``norm_adv_by_global_std_in_grpo``.
+        norm_adv_by_global_std_in_grpo (bool): Whether to divide centered chunk rewards across all
+            multi-unit groups by a single batch-global RMS std (Dr.GRPO relative weighting with unit
+            advantage RMS). Mutually exclusive with ``norm_adv_by_std_in_grpo``. Defaults to ``False``.
         epsilon (float): Numerical stability floor added to std denominator. Defaults to ``1e-6``.
         metrics (dict[str, Any] | None): Optional metrics dictionary populated with chunk GRPO diagnostics.
             Defaults to ``None``.
 
     Returns:
-        tuple[torch.Tensor, dict[tuple[str, int], torch.Tensor], list[tuple[str, int] | None]]:
-            ``(row_advantages, chunk_group_tensors, row_group_keys)`` where ``row_advantages`` has
-            shape ``(num_rows,)`` on ``chunk_rewards.device``/``dtype``.
+        tuple[torch.Tensor, dict[tuple[str, int], torch.Tensor], list[tuple[str, int] | None], float | None]:
+            ``(row_advantages, chunk_group_tensors, row_group_keys, global_centered_std)`` where
+            ``row_advantages`` has shape ``(num_rows,)`` on ``chunk_rewards.device``/``dtype`` and
+            ``global_centered_std`` is the scalar global denominator when
+            ``norm_adv_by_global_std_in_grpo=True`` (otherwise ``None``).
 
     Raises:
-        ValueError: If dtypes/lengths are invalid, ``batch_keys`` are malformed, any non-padding row
-            (``chunk_id >= 0``) has a non-finite ``chunk_reward``, or turns within the same
-            ``(uid, session_id, chunk_id)`` report conflicting ``chunk_reward`` values.
+        ValueError: If both std normalization modes are enabled, dtypes/lengths are invalid,
+            ``batch_keys`` are malformed, any non-padding row (``chunk_id >= 0``) has a non-finite
+            ``chunk_reward``, or turns within the same ``(uid, session_id, chunk_id)`` report
+            conflicting ``chunk_reward`` values.
     """
+    if norm_adv_by_std_in_grpo and norm_adv_by_global_std_in_grpo:
+        raise ValueError("norm_adv_by_std_in_grpo and norm_adv_by_global_std_in_grpo cannot both be True")
     if chunk_ids.is_floating_point() or chunk_ids.dtype == torch.bool:
         raise ValueError(f"chunk_id tensor must have an integer dtype (not bool/float), got {chunk_ids.dtype}")
     if chunk_rewards.dtype == torch.bool:
@@ -357,6 +367,8 @@ def _compute_chunk_grpo_advantages(
     zero_var_groups = 0
     group_sizes: list[int] = []
     within_stds: list[float] = []
+    centered_sq_sum = 0.0
+    centered_unit_count = 0
 
     for group_key, units in group_to_units.items():
         vals = torch.tensor([unit_rewards[u] for u in units], dtype=dtype, device=device)
@@ -375,15 +387,33 @@ def _compute_chunk_grpo_advantages(
         within_stds.append(std_scalar)
         if std_scalar <= 1e-8:
             zero_var_groups += 1
+            centered_unit_count += group_size
             for u in units:
                 unit_advs[u] = 0.0
             continue
+        centered_vec = vals - mean_val
         if norm_adv_by_std_in_grpo:
-            adv_vec = (vals - mean_val) / (std_val + epsilon)
+            adv_vec = centered_vec / (std_val + epsilon)
         else:
-            adv_vec = vals - mean_val
+            adv_vec = centered_vec
+            if norm_adv_by_global_std_in_grpo:
+                centered_sq_sum += float((centered_vec * centered_vec).sum().item())
+                centered_unit_count += group_size
         for u, adv_val in zip(units, adv_vec.detach().cpu().tolist(), strict=True):
             unit_advs[u] = float(adv_val)
+
+    global_centered_std: float | None = None
+    if norm_adv_by_global_std_in_grpo:
+        global_centered_std = (
+            math.sqrt(centered_sq_sum / float(centered_unit_count)) if centered_unit_count > 0 else 0.0
+        )
+        if global_centered_std > 1e-8:
+            denom = global_centered_std + epsilon
+            for u in list(unit_advs.keys()):
+                unit_advs[u] = unit_advs[u] / denom
+        else:
+            for u in list(unit_advs.keys()):
+                unit_advs[u] = 0.0
 
     row_scores = torch.zeros(num_rows, dtype=dtype, device=device)
     valid_adv_abs: list[float] = []
@@ -402,10 +432,12 @@ def _compute_chunk_grpo_advantages(
         metrics["adv/chunk_group_size_min"] = float(min(group_sizes))
         metrics["adv/chunk_reward_mean"] = float(sum(all_unit_rews)) / float(len(all_unit_rews))
         metrics["adv/chunk_reward_std_within_group"] = float(sum(within_stds)) / float(num_groups)
+        if global_centered_std is not None:
+            metrics["adv/chunk_global_centered_std"] = float(global_centered_std)
         if valid_adv_abs:
             metrics["adv/chunk_adv_abs_mean"] = float(sum(valid_adv_abs)) / float(len(valid_adv_abs))
 
-    return row_scores, group_tensors, row_group_keys
+    return row_scores, group_tensors, row_group_keys, global_centered_std
 
 
 def _apply_chunk_turn_adv_deltas(
@@ -474,6 +506,7 @@ def _apply_chunk_turn_reward_overrides(
     row_group_keys: list[tuple[str, int] | None],
     turn_reward_override: torch.Tensor,
     norm_adv_by_std_in_grpo: bool,
+    global_centered_std: float | None = None,
     adv_floor: float = -1.0,
     metrics: dict[str, Any] | None = None,
 ) -> torch.Tensor:
@@ -535,6 +568,8 @@ def _apply_chunk_turn_reward_overrides(
             extended = torch.cat([group_vals, ov_val.unsqueeze(0)], dim=0)
             denom = extended.std(unbiased=True) if extended.numel() > 1 else torch.ones_like(group_mean)
             raw_adv = (ov_val - group_mean) / (denom + 1e-6)
+        elif global_centered_std is not None and global_centered_std > 1e-8:
+            raw_adv = (ov_val - group_mean) / (global_centered_std + 1e-6)
         else:
             raw_adv = ov_val - group_mean
         bounded_override = torch.clamp(raw_adv, min=adv_floor, max=0.0)
@@ -636,11 +671,13 @@ def compute_advantage_for_multi_trajectories(
             raise NotImplementedError(
                 "Chunk-wise GRPO does not yet support algorithm.use_kl_in_reward=True"
             )
-        scores, group_tensors, row_group_keys = _compute_chunk_grpo_advantages(
+        norm_adv_by_global_std = _config_bool(config, "norm_adv_by_global_std_in_grpo", False)
+        scores, group_tensors, row_group_keys, global_centered_std = _compute_chunk_grpo_advantages(
             batch_keys=batch_keys,
             chunk_ids=chunk_ids_tensor,
             chunk_rewards=rew_flat,
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            norm_adv_by_global_std_in_grpo=norm_adv_by_global_std,
             metrics=metrics,
         )
         if "turn_adv_delta" in batch_tensor_keys:
@@ -657,6 +694,7 @@ def compute_advantage_for_multi_trajectories(
                 row_group_keys=row_group_keys,
                 turn_reward_override=data.batch["turn_reward_override"],
                 norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                global_centered_std=global_centered_std,
                 metrics=metrics,
             )
         scores = scores.unsqueeze(-1) * data.batch["response_mask"]

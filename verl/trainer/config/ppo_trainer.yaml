@@ -80,6 +80,9 @@ algorithm:
   # Whether to normalize advantages by std (specific to GRPO)
   norm_adv_by_std_in_grpo: True
 
+  # Whether to normalize centered GRPO advantages by a single batch-global std instead of per-group std
+  norm_adv_by_global_std_in_grpo: False
+
   # Group filtering configuration used by DAPO and entropy-based sampling
   filter_groups:
 

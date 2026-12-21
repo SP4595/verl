@@ -235,6 +235,13 @@ def compute_advantage(
     elif adv_estimator == AdvantageEstimator.GRPO:
         # Initialize the mask for GRPO calculation
         grpo_calculation_mask = data.batch["response_mask"]
+        norm_adv_by_global_std = (
+            bool(config.get("norm_adv_by_global_std_in_grpo", False))
+            if config is not None and hasattr(config, "get")
+            else bool(getattr(config, "norm_adv_by_global_std_in_grpo", False))
+            if config is not None
+            else False
+        )
 
         # Call compute_grpo_outcome_advantage with parameters matching its definition
         advantages, returns = core_algos.compute_grpo_outcome_advantage(
@@ -242,6 +249,7 @@ def compute_advantage(
             response_mask=grpo_calculation_mask,
             index=data.non_tensor_batch["uid"],
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            norm_adv_by_global_std_in_grpo=norm_adv_by_global_std,
         )
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
