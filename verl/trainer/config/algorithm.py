@@ -632,6 +632,8 @@ class AlgoConfig(BaseConfig):
         norm_adv_by_global_std_in_grpo (bool): Whether to normalize centered GRPO advantages by one
             batch-global standard deviation instead of each group's own std (mutually exclusive with
             ``norm_adv_by_std_in_grpo``). Defaults to ``False``.
+        turn_override_adv_floor (float): Lower clamp bound (``<= 0.0``) on single-turn negative
+            override advantages (``turn_reward_override``). Defaults to ``-1.0``.
         use_kl_in_reward (bool): Whether to enable in-reward KL penalty.
         kl_penalty (str): How to estimate KL divergence: "kl", "abs", "mse", "low_var_kl", or "full".
         kl_ctrl (KLControlConfig): KL control configuration.
@@ -661,6 +663,7 @@ class AlgoConfig(BaseConfig):
     adv_estimator: str = "gae"
     norm_adv_by_std_in_grpo: bool = True
     norm_adv_by_global_std_in_grpo: bool = False
+    turn_override_adv_floor: float = -1.0
     use_kl_in_reward: bool = False
     kl_penalty: str = "kl"
     kl_ctrl: KLControlConfig = field(default_factory=KLControlConfig)

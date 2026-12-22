@@ -256,6 +256,38 @@ def _config_bool(config: Any, key: str, default: bool = False) -> bool:
     return bool(getattr(config, key, default))
 
 
+def _config_nonpositive_float(config: Any, key: str, default: float = -1.0) -> float:
+    """Safely read and validate a finite non-positive float from a mapping or attribute-style config.
+
+    Args:
+        config (Any): Algorithm config (``DictConfig``, ``dict``, dataclass, or ``None``).
+        key (str): Parameter name to inspect.
+        default (float): Fallback value when ``config`` is ``None`` or lacks ``key``.
+            Defaults to ``-1.0``.
+
+    Returns:
+        float: Validated finite float ``<= 0.0``.
+
+    Raises:
+        ValueError: If the configured value is a ``bool``, non-numeric, non-finite, or ``> 0.0``.
+    """
+    raw: Any = default
+    if config is not None:
+        if isinstance(config, Mapping):
+            raw = config.get(key, default)
+        else:
+            getter = getattr(config, "get", None)
+            raw = getter(key, default) if callable(getter) else getattr(config, key, default)
+    if raw is None:
+        raw = default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"{key} must be a finite float <= 0.0, got {raw!r}")
+    value = float(raw)
+    if not math.isfinite(value) or value > 0.0:
+        raise ValueError(f"{key} must be a finite float <= 0.0, got {raw!r}")
+    return value
+
+
 def _compute_chunk_grpo_advantages(
     *,
     batch_keys: list[str],
@@ -688,6 +720,7 @@ def compute_advantage_for_multi_trajectories(
                 metrics=metrics,
             )
         if "turn_reward_override" in batch_tensor_keys:
+            turn_override_adv_floor = _config_nonpositive_float(config, "turn_override_adv_floor", -1.0)
             scores = _apply_chunk_turn_reward_overrides(
                 scores,
                 group_tensors=group_tensors,
@@ -695,6 +728,7 @@ def compute_advantage_for_multi_trajectories(
                 turn_reward_override=data.batch["turn_reward_override"],
                 norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
                 global_centered_std=global_centered_std,
+                adv_floor=turn_override_adv_floor,
                 metrics=metrics,
             )
         scores = scores.unsqueeze(-1) * data.batch["response_mask"]
@@ -740,12 +774,14 @@ def compute_advantage_for_multi_trajectories(
     if "turn_adv_delta" in data.batch.keys():
         raise NotImplementedError("turn_adv_delta is only supported in chunk-level GRPO mode")
     if "turn_reward_override" in data.batch.keys():
+        turn_override_adv_floor = _config_nonpositive_float(config, "turn_override_adv_floor", -1.0)
         scores = _apply_turn_reward_overrides(
             scores,
             final_data=final_data,
             row_to_local_index=row_to_local_index,
             turn_reward_override=data.batch["turn_reward_override"],
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            adv_floor=turn_override_adv_floor,
             metrics=metrics,
         )
     scores = scores.unsqueeze(-1) * data.batch["response_mask"]

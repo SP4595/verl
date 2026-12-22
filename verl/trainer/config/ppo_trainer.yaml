@@ -83,6 +83,9 @@ algorithm:
   # Whether to normalize centered GRPO advantages by a single batch-global std instead of per-group std
   norm_adv_by_global_std_in_grpo: False
 
+  # Lower clamp bound (<= 0.0) on single-turn negative override advantages (turn_reward_override)
+  turn_override_adv_floor: -1.0
+
   # Group filtering configuration used by DAPO and entropy-based sampling
   filter_groups:
 
