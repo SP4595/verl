@@ -86,6 +86,9 @@ algorithm:
   # Lower clamp bound (<= 0.0) on single-turn negative override advantages (turn_reward_override)
   turn_override_adv_floor: -1.0
 
+  # Optional symmetric magnitude bound (> 0.0) on chunk-level GRPO advantages (null = disabled)
+  chunk_adv_clip: null
+
   # Group filtering configuration used by DAPO and entropy-based sampling
   filter_groups:
 

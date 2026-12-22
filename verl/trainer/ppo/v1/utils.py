@@ -288,6 +288,36 @@ def _config_nonpositive_float(config: Any, key: str, default: float = -1.0) -> f
     return value
 
 
+def _config_optional_positive_float(config: Any, key: str) -> float | None:
+    """Safely read and validate an optional finite positive float from a config object.
+
+    Args:
+        config (Any): Algorithm config (``DictConfig``, ``dict``, dataclass, or ``None``).
+        key (str): Parameter name to inspect.
+
+    Returns:
+        float | None: Validated finite float ``> 0.0``, or ``None`` when unset/null.
+
+    Raises:
+        ValueError: If the configured value is a ``bool``, non-numeric, non-finite, or ``<= 0.0``.
+    """
+    raw: Any = None
+    if config is not None:
+        if isinstance(config, Mapping):
+            raw = config.get(key, None)
+        else:
+            getter = getattr(config, "get", None)
+            raw = getter(key, None) if callable(getter) else getattr(config, key, None)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"{key} must be a finite float > 0.0 or None, got {raw!r}")
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"{key} must be a finite float > 0.0 or None, got {raw!r}")
+    return value
+
+
 def _compute_chunk_grpo_advantages(
     *,
     batch_keys: list[str],
@@ -596,15 +626,20 @@ def _apply_chunk_turn_reward_overrides(
         group_vals = group_tensors[group_key]
         group_mean = group_vals.mean()
         ov_val = overrides[row_idx]
-        if norm_adv_by_std_in_grpo:
-            extended = torch.cat([group_vals, ov_val.unsqueeze(0)], dim=0)
-            denom = extended.std(unbiased=True) if extended.numel() > 1 else torch.ones_like(group_mean)
-            raw_adv = (ov_val - group_mean) / (denom + 1e-6)
-        elif global_centered_std is not None and global_centered_std > 1e-8:
-            raw_adv = (ov_val - group_mean) / (global_centered_std + 1e-6)
+        if group_mean.item() <= ov_val.item():
+            # Low-reward or 0-probe chunk where group_mean <= override reward (e.g. <= 0.0):
+            # apply adv_floor directly so unparseable/truncated turns still get a bounded negative signal.
+            bounded_override = torch.full_like(group_mean, adv_floor)
         else:
-            raw_adv = ov_val - group_mean
-        bounded_override = torch.clamp(raw_adv, min=adv_floor, max=0.0)
+            if norm_adv_by_std_in_grpo:
+                extended = torch.cat([group_vals, ov_val.unsqueeze(0)], dim=0)
+                denom = extended.std(unbiased=True) if extended.numel() > 1 else torch.ones_like(group_mean)
+                raw_adv = (ov_val - group_mean) / (denom + 1e-6)
+            elif global_centered_std is not None and global_centered_std > 1e-8:
+                raw_adv = (ov_val - group_mean) / (global_centered_std + 1e-6)
+            else:
+                raw_adv = ov_val - group_mean
+            bounded_override = torch.clamp(raw_adv, min=adv_floor, max=0.0)
         clamped = torch.minimum(scores[row_idx], bounded_override)
         updated[row_idx] = clamped
         applied_advs.append(float(clamped.item()))
@@ -712,6 +747,20 @@ def compute_advantage_for_multi_trajectories(
             norm_adv_by_global_std_in_grpo=norm_adv_by_global_std,
             metrics=metrics,
         )
+        chunk_adv_clip = _config_optional_positive_float(config, "chunk_adv_clip")
+        if chunk_adv_clip is not None:
+            valid_mask = torch.tensor(
+                [key is not None for key in row_group_keys], device=scores.device, dtype=torch.bool
+            )
+            valid_count = int(valid_mask.sum().item())
+            clipped_mask = valid_mask & (scores.abs() > chunk_adv_clip)
+            clipped_count = int(clipped_mask.sum().item())
+            scores = torch.clamp(scores, min=-chunk_adv_clip, max=chunk_adv_clip)
+            if metrics is not None:
+                metrics["adv/chunk_adv_clipped_count"] = float(clipped_count)
+                metrics["adv/chunk_adv_clipped_frac"] = (
+                    float(clipped_count) / float(valid_count) if valid_count > 0 else 0.0
+                )
         if "turn_adv_delta" in batch_tensor_keys:
             scores = _apply_chunk_turn_adv_deltas(
                 scores,

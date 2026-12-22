@@ -634,6 +634,10 @@ class AlgoConfig(BaseConfig):
             ``norm_adv_by_std_in_grpo``). Defaults to ``False``.
         turn_override_adv_floor (float): Lower clamp bound (``<= 0.0``) on single-turn negative
             override advantages (``turn_reward_override``). Defaults to ``-1.0``.
+        chunk_adv_clip (Optional[float]): Optional symmetric magnitude bound (``> 0.0``) applied
+            to chunk-level GRPO advantages ``[-chunk_adv_clip, +chunk_adv_clip]`` to prevent rare
+            short-circuit or outlier chunks from causing extreme advantage spikes. Defaults to
+            ``None`` (disabled).
         use_kl_in_reward (bool): Whether to enable in-reward KL penalty.
         kl_penalty (str): How to estimate KL divergence: "kl", "abs", "mse", "low_var_kl", or "full".
         kl_ctrl (KLControlConfig): KL control configuration.
@@ -664,6 +668,7 @@ class AlgoConfig(BaseConfig):
     norm_adv_by_std_in_grpo: bool = True
     norm_adv_by_global_std_in_grpo: bool = False
     turn_override_adv_floor: float = -1.0
+    chunk_adv_clip: Optional[float] = None
     use_kl_in_reward: bool = False
     kl_penalty: str = "kl"
     kl_ctrl: KLControlConfig = field(default_factory=KLControlConfig)
